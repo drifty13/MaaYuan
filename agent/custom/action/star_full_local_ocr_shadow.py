@@ -19,9 +19,11 @@ from utils.star_swipe_calibration import swipe_pipeline
 from utils.star_frame_stability import NameStability, glyph_motion
 from utils.star_backpack_navigation import prepare_star_backpack_entry,identify_star_entry,run_navigation_node
 from utils.star_four_row_inventory import (
-    BoundaryPositionError, PageStore, PositionInventory, classify_boundary, classify_scan_transition, confirmed_no_move,
-    frame_stability, initial_forward_plan, layout, name_compensation_candidate,
-    name_compensation_swipe, plan_forward, recovery_swipe, validate_fields, validate_swipe, verify_recovery,
+    BoundaryPositionError, MAX_FORWARD_TOUCH_PX, PageStore, PositionInventory,
+    assess_frontier, classify_boundary,
+    classify_scan_transition, confirmed_no_move, forward_swipe_points, frame_stability,
+    frontier_correction_swipe, initial_forward_plan, layout, name_compensation_candidate,
+    name_compensation_swipe, plan_forward, recovery_swipe, unanchored_edge_probe, validate_swipe, verify_recovery,
 )
 __all__=['StarFullLocalOcrShadow']
 SCAN_SWIPE_TIMING = {'swipe_duration_ms': 600, 'swipe_end_hold_ms': 600}
@@ -119,7 +121,7 @@ class FullShadowSession:
         self.settling_geometry=geometry
         page=self.recognizer.image(image,sid,geometry=geometry,geometry_wall_ms=gm);page['section']=self.section;page['capture']=self.last_capture;page['identity']=check;self.pending=page
         for r in page['records']:r['section']=self.section;r['businessCandidate']['page_type']=self.section
-        validate_fields(page);return page
+        return page
     def save_page(self,page,cycle,gesture=None):
         page['timing']['before_save_cycle_ms']=now_ms(cycle);entry=self.store.save(page)
         stat={'image':page['sourceImageId'],'section':self.section,'status':page['status'],**page['timing'],'capture_ms':page['capture']['capture_ms'],'png_save_ms':page['capture']['png_save_ms'],'save_ms':entry['save_ms'],'complete_cycle_ms':now_ms(cycle),'cumulative_wall_ms':now_ms(self.started)}
@@ -182,17 +184,24 @@ class FullShadowSession:
         if time.perf_counter()>summary['_deadline']:raise TimeoutError('section time limit')
         kind=plan['mode'];touch=plan['touch_length_px'];rows=plan['target_rows']
         begin=plan['swipe_begin'];end=plan['swipe_end']
-        if kind=='recovery':
-            if (rows not in (1,2) or begin[0]!=360 or end[0]!=360
-                    or not 280<=begin[1]<end[1]<=1040 or end[1]-begin[1]!=touch):
+        if kind == 'recovery':
+            if (rows not in (1, 2) or begin[0] != 360 or end[0] != 360
+                    or not 280 <= begin[1] < end[1] <= 1040 or end[1] - begin[1] != touch):
                 raise ValueError('recovery swipe outside the verified content viewport')
+        elif kind == 'frontier_correction':
+            if (rows != 0 or begin[0] != 360 or end[0] != 360 or touch <= 0
+                    or not all(280 <= y <= 1040 for y in (begin[1], end[1]))
+                    or abs(begin[1] - end[1]) != touch):
+                raise ValueError('frontier correction outside the verified content viewport')
         else:
-            if begin!=[360,1000] or end!=[360,1000-touch]:
+            expected_begin, expected_end = forward_swipe_points(touch)
+            if begin != expected_begin or end != expected_end:
                 raise ValueError('forward swipe does not match its plan')
-            if kind=='normal' and rows==4:
-                validate_swipe(begin,end)
-            elif not (kind=='bridge' and rows in (1,2) and 80<=touch<600
-                      or kind=='compensation' and rows==0 and 300<=end[1]<1000):
+            if kind == 'normal' and rows == 4:
+                validate_swipe(begin, end)
+            elif not (kind == 'frontier' and rows == 4 and 80 <= touch <= MAX_FORWARD_TOUCH_PX
+                      or kind == 'bridge' and rows in (1, 2) and 80 <= touch < 600
+                      or kind == 'compensation' and rows == 0 and 300 <= end[1] < 1000):
                 raise ValueError('invalid forward or compensation swipe plan')
         summary['swipes']+=1
         params={'swipe_begin':begin,'swipe_end':end,**SCAN_SWIPE_TIMING}
@@ -218,16 +227,107 @@ class FullShadowSession:
         finally:
             ev['stability_checks']=self.current_stability;ev['post_gesture_wall_ms']=now_ms(released)
 
-    def process_transition(self,summary,inventory,previous,after,page,plan,cycle,event,*,extra_touch=0):
+    def process_frontier(self, summary, inventory, before, after, page, plan, cycle, event):
+        """Use a verified frontier to accept new rows or correct an obstructed landing."""
+        predecessor = inventory.last_page
+        first_row = predecessor.get('frontier_first_source_row')
+        if first_row is not None and np.array_equal(before, after):
+            # The same pixels verify only leading overlap we already removed.
+            # Keep current OCR and every trailing row for the terminal checks.
+            geometry = {**page['geometry'], 'cards': [card for card in page['geometry']['cards']
+                                                       if card['rowIndex'] >= first_row]}
+            records = [record for record in page['records'] if record['row'] >= first_row]
+            last_row = max((record['row'] for record in records), default=first_row - 1)
+            if not records or any(card['rowIndex'] > last_row for card in geometry['cards']):
+                raise RuntimeError('stationary frontier still contains an unconfirmed row; checkpoint preserved')
+            projected = {**page, 'geometry': geometry, 'records': records,
+                         'frontier_first_source_row': first_row}
+            return FullShadowSession.process_transition(self, summary, inventory, before, after,
+                                                        projected, plan, cycle, event, raw_page=page)
+        predecessor_base = inventory.last_base
+        next_row = inventory.next_row
+        assessment = assess_frontier(predecessor, page, before, after, plan,
+                                     previous_base=predecessor_base, next_row=next_row)
+        correction_limit = 2
+        if assessment is None:
+            probe = unanchored_edge_probe(page)
+            if probe is None:
+                return None
+            assessment = {'page': None, 'shift_px': None, 'correction_px': probe,
+                          'reason': 'unanchored_top_obstruction' if probe < 0 else 'unanchored_bottom_obstruction'}
+            correction_limit = 1
+        elif assessment['page'] is None and assessment['correction_px'] is None:
+            return None
+
+        source_image_id = page['sourceImageId']
+        max_shift = plan['touch_length_px'] * 1.3 + 16
+        for attempt in range(correction_limit + 1):
+            details = {key: value for key, value in assessment.items() if key != 'page'}
+            page['frontier'] = details
+            event['frontier'] = details
+            usable = assessment['page']
+            if usable is not None:
+                first_row = min(record['row'] for record in usable['records'])
+                if any(card['rowIndex'] < first_row for card in page['geometry']['cards']):
+                    usable['frontier_first_source_row'] = first_row
+                new_rows = len(layout(usable['geometry'])['groups'])
+                next_plan = plan_forward(usable['geometry'], frontier_offset=new_rows)
+                accepted = inventory.accept_frontier(usable)
+                decision = {'state': 'MOVED', 'basis': 'frontier', 'row_offset': next_row - predecessor_base}
+                event['scan_state'] = decision['state']
+                status = 'accepted' if accepted['new_count'] == 16 else 'position_merged'
+                page.update(status=status, scan_transition=decision, acceptance=accepted,
+                            next_swipe_plan=next_plan)
+                if status == 'accepted':
+                    summary['normal_pages'] += 1
+                self.save_page(page, cycle, event)
+                return after, usable, next_plan, decision
+
+            correction = assessment['correction_px']
+            if correction is None or attempt == correction_limit:
+                raise RuntimeError('frontier remained obstructed; checkpoint preserved')
+            correction_plan = frontier_correction_swipe(correction)
+            page.update(status='frontier_correction_required', frontier_correction=correction_plan)
+            event['scan_state'] = 'FRONTIER_CORRECTION_REQUIRED'
+            self.save_page(page, cycle, event)
+
+            self.progress('frontier_correction')
+            label = f'{source_image_id}-frontier-correction-{attempt + 1}'
+            cycle = time.perf_counter()
+            after, event = self.swipe_capture(summary, correction_plan, label)
+            summary['frontier_corrections'] = summary.get('frontier_corrections', 0) + 1
+            page = self.recognize(after, label)
+            if correction > 0:
+                max_shift += correction_plan['touch_length_px'] * 1.5
+            previous_shift = assessment['shift_px']
+            shift_bounds = (2, max_shift)
+            if previous_shift is not None:
+                limit = correction_plan['touch_length_px'] * 1.5 + 10
+                local_min, local_max = (-2, limit) if correction > 0 else (-limit, 2)
+                shift_bounds = (max(2, previous_shift + local_min),
+                                min(max_shift, previous_shift + local_max))
+            measurement_plan = {**plan, 'frontier_shift_bounds_px': shift_bounds}
+            assessment = assess_frontier(predecessor, page, before, after, measurement_plan,
+                                         previous_base=predecessor_base, next_row=next_row)
+            if assessment is None:
+                raise RuntimeError('frontier position unconfirmed after correction; checkpoint preserved')
+            if (assessment['page'] is None and previous_shift is not None
+                    and abs(assessment['shift_px'] - previous_shift) < 2):
+                page['frontier'] = {key: value for key, value in assessment.items() if key != 'page'}
+                raise RuntimeError('frontier correction did not move the list; checkpoint preserved')
+
+    def process_transition(self,summary,inventory,previous,after,page,plan,cycle,event,*,extra_touch=0,raw_page=None):
         decision=classify_scan_transition(inventory.last_page,page,previous,after,plan,extra_touch=extra_touch)
         page['scan_transition']=decision;event['scan_state']=decision['state']
+        diagnostics = page if raw_page is None else raw_page
+        diagnostics['scan_transition'] = decision
         if decision['state']=='TERMINAL_CANDIDATES':
-            page['status']='terminal_candidates'
-            self.save_page(page,cycle,event)
+            page['status']=diagnostics['status']='terminal_candidates'
+            self.save_page(diagnostics,cycle,event)
             return after,page,plan,decision
         if decision['state']=='RECOVERY_REQUIRED':
-            page['status']='recovery_required'
-            self.save_page(page,cycle,event)
+            page['status']=diagnostics['status']='recovery_required'
+            self.save_page(diagnostics,cycle,event)
             image,recovered,next_plan=self.recover_position(
                 summary,inventory,page,previous,after,plan,extra_touch=extra_touch)
             return image,recovered,next_plan,decision
@@ -242,10 +342,16 @@ class FullShadowSession:
         if decision['state']=='MOVED':
             groups=layout(page['geometry'])['groups']
             if len(groups)>=3 and all(len(row)==4 for row in groups):
-                plan=plan_forward(page['geometry'])
+                frontier_offset = inventory.next_row - inventory.last_base
+                plan = (plan_forward(page['geometry'], frontier_offset=frontier_offset)
+                        if frontier_offset in (3, 4) else plan_forward(page['geometry']))
                 page['next_swipe_plan']=plan
         if page['status']=='accepted':summary['normal_pages']+=1
-        self.save_page(page,cycle,event)
+        if raw_page is not None:
+            raw_page.update(status=page['status'], acceptance=transition)
+            if 'next_swipe_plan' in page:
+                raw_page['next_swipe_plan'] = page['next_swipe_plan']
+        self.save_page(diagnostics,cycle,event)
         return after,page,plan,decision
 
     def _observe_terminal_probe(self,previous,page,before,after,plan,cycle,event):
@@ -394,10 +500,15 @@ class FullShadowSession:
         summary['bottom_attempts']+=1;cycle=time.perf_counter()
         after,event=self.swipe_capture(summary,plan,'bottom-confirmation')
         page=self.recognize(after,first_page['sourceImageId']+'-confirmation')
-        if name_compensation_candidate(page) is not None:
-            raise RuntimeError('incomplete name on confirmation frame; checkpoint preserved')
-        image,page,next_plan,decision=FullShadowSession.process_transition(
-            self,summary,self.inventories[self.section],first,after,page,plan,cycle,event)
+        frontier = FullShadowSession.process_frontier(self, summary, self.inventories[self.section],
+                                                      first, after, page, plan, cycle, event)
+        if frontier is not None:
+            image, page, next_plan, decision = frontier
+        else:
+            if name_compensation_candidate(page) is not None:
+                raise RuntimeError('incomplete name on confirmation frame; checkpoint preserved')
+            image,page,next_plan,decision=FullShadowSession.process_transition(
+                self,summary,self.inventories[self.section],first,after,page,plan,cycle,event)
         if decision['state']!='NO_MOVE_CANDIDATE':
             summary['bottom_resumes']+=1
             event['stationary_confirmation']=False
@@ -421,7 +532,7 @@ class FullShadowSession:
             raise RuntimeError('position recovery already attempted at this checkpoint')
         self.recovery_checkpoints.add(checkpoint);started=time.perf_counter()
         summary['recovery_attempts']+=1
-        forward_rows=forward_plan['target_rows']
+        forward_rows=forward_plan.get('expected_row_offset', forward_plan['target_rows'])
         reverse_rows=min(2,inventory.last_base+forward_rows)
         event={'section':self.section,'checkpoint_row':inventory.next_row,'unresolved_image':page['sourceImageId'],
                'forward_rows':forward_rows,'attempt':1,'success':False}
@@ -484,8 +595,12 @@ class FullShadowSession:
             after,event=self.swipe_capture(summary,plan,f'page-{page_number:03d}')
             origin_page=v.last_page
             page=self.recognize(after,f'{section}-{page_number:03d}')
-            obstruction=name_compensation_candidate(page)
-            if obstruction is not None:
+            frontier = FullShadowSession.process_frontier(self, summary, v, previous, after, page,
+                                                          plan, cycle, event)
+            obstruction = name_compensation_candidate(page) if frontier is None else None
+            if frontier is not None:
+                image, page, plan, decision = frontier
+            elif obstruction is not None:
                 image,page,plan,decision=self.compensate_name(summary,v,previous,page,plan,cycle,event,obstruction)
             else:
                 image,page,plan,decision=FullShadowSession.process_transition(
