@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from pathlib import Path
 from types import MethodType
 from types import SimpleNamespace
@@ -172,7 +173,8 @@ def owner(image):
         calls.append((node,override));return SimpleNamespace(status=SimpleNamespace(succeeded=True))
     result=SimpleNamespace(context=SimpleNamespace(tasker=SimpleNamespace(stopping=False),run_task=run),
         bag_ref=frame('main'),progress=Mock(),capture=Mock(return_value=image),
-        stabilize=Mock(side_effect=lambda image,*args:image),prepare=Mock(side_effect=AssertionError('entry must not run on Tab switch')))
+        stabilize=Mock(side_effect=lambda image,*args:image),defer_capture_writes=nullcontext,
+        prepare=Mock(side_effect=AssertionError('entry must not run on Tab switch')))
     result.check_backpack=MethodType(FullShadowSession.check_backpack,result)
     return result,calls
 

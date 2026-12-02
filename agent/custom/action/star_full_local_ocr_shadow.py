@@ -3,6 +3,8 @@
 No upload orchestration is imported or executed. Existing production entries stay unchanged.
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import json,time,traceback,os,uuid
 from datetime import datetime
@@ -49,6 +51,9 @@ class FullShadowSession:
         self.inventories={s:PositionInventory(s) for s in ('main','support')};self.sections={};self.call_count=0;self.ocr_backend=None;self.recognizer=None;self.pending=None;self.last_capture=None;self.bag_ref=None
         self.recovery_checkpoints=set();self.position_recoveries=[]
         self.settling_geometry=None;self.settled_frame=None
+        self.capture_batch = None
+        self.pending_capture_write = None
+        self.capture_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='star-capture')
         self.store=PageStore(self.out/'pages');self.outcome='running';self.experience=empty_experience('experience_not_started');self.bag=empty_bag('bag_not_started')
     def check(self):
         if self.context.tasker.stopping:raise InterruptedError('Shadow stopped')
@@ -60,9 +65,62 @@ class FullShadowSession:
         if not job.succeeded:raise RuntimeError('screenshot failed')
         im=np.ascontiguousarray(job.get()).copy()
         if im.shape!=(1280,720,3):raise ValueError('720x1280 BGR required')
-        im.flags.writeable=False;ms=now_ms(started);started=time.perf_counter();save_image(self.out/name,im)
-        rec={'file':name,'capture_ms':ms,'png_save_ms':now_ms(started),'elapsed_ms':now_ms(self.started),'pixel_sha256':hash_image(im)}
-        self.captures.append(rec);self.last_capture=rec;return im
+        im.flags.writeable = False
+        capture_ms = now_ms(started)
+        batch = self.capture_batch
+        png_save_ms = self.save_capture_png(name, im) if batch is None else None
+        record = {'file': name, 'capture_ms': capture_ms, 'png_save_ms': png_save_ms,
+                  'elapsed_ms': now_ms(self.started), 'pixel_sha256': hash_image(im)}
+        if batch is not None:
+            batch.append((record, im))
+        self.captures.append(record)
+        self.last_capture = record
+        return im
+
+    def save_capture_png(self, name, image):
+        started = time.perf_counter()
+        save_image(self.out / name, image)
+        return now_ms(started)
+
+    def write_capture_batch(self, batch):
+        results = []
+        for record, image in batch:
+            try:
+                elapsed = self.save_capture_png(record['file'], image)
+            except Exception as error:
+                results.append((record, None, error))
+            else:
+                results.append((record, elapsed, None))
+        return results
+
+    def flush_capture_writes(self):
+        future = self.pending_capture_write
+        if future is None:
+            return
+        self.pending_capture_write = None
+        first_error = None
+        for record, elapsed, error in future.result():
+            record['png_save_ms'] = elapsed
+            if error is not None:
+                record['png_save_error'] = str(error)
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    @contextmanager
+    def defer_capture_writes(self):
+        # Hold one sequence in memory. Encode after the last stability check.
+        self.flush_capture_writes()
+        batch = []
+        self.capture_batch = batch
+        try:
+            yield
+        finally:
+            self.capture_batch = None
+            if batch:
+                self.pending_capture_write = self.capture_writer.submit(self.write_capture_batch, batch)
+
     def record_navigation(self,result):
         self.navigation.append(result);self.nav_total_ms+=result['navigation_ms'];write(self.out/'navigation.json',{'routes':self.navigation,'navigation_ms':self.nav_total_ms,'reverse_list_swipes':0})
     def prepare(self):
@@ -123,6 +181,7 @@ class FullShadowSession:
         for r in page['records']:r['section']=self.section;r['businessCandidate']['page_type']=self.section
         return page
     def save_page(self,page,cycle,gesture=None):
+        self.flush_capture_writes()
         page['timing']['before_save_cycle_ms']=now_ms(cycle);entry=self.store.save(page)
         stat={'image':page['sourceImageId'],'section':self.section,'status':page['status'],**page['timing'],'capture_ms':page['capture']['capture_ms'],'png_save_ms':page['capture']['png_save_ms'],'save_ms':entry['save_ms'],'complete_cycle_ms':now_ms(cycle),'cumulative_wall_ms':now_ms(self.started)}
         if gesture:stat.update(native_swipe_ms=gesture['native_swipe_ms'],wait_ms=gesture['wait_ms'])
@@ -202,29 +261,30 @@ class FullShadowSession:
             elif not (kind == 'frontier' and rows == 4 and 80 <= touch <= MAX_FORWARD_TOUCH_PX
                       or kind == 'bridge' and rows in (1, 2) and 80 <= touch < 600):
                 raise ValueError('invalid forward swipe plan')
-        summary['swipes']+=1
-        params={'swipe_begin':begin,'swipe_end':end,**SCAN_SWIPE_TIMING}
-        with (self.out/f'{self.section}-swipe-{summary["swipes"]:03d}-claim.json').open('x',encoding='utf-8') as f:json.dump(params,f)
-        started=time.perf_counter();d=self.context.run_task('StarSwipeEndHoldCalibrationNative',swipe_pipeline(params));released=time.perf_counter();ms=now_ms(started)
-        if not d or not d.status.succeeded:raise RuntimeError('native swipe failed')
-        actions=[n.action for n in d.nodes if n.action]
-        if len(actions)!=1 or not actions[0].success:raise RuntimeError('one successful native Swipe required')
-        ev={'section':self.section,'swipe':summary['swipes'],'purpose':label,'params':params,'native_swipe_ms':ms,'raw_actions':[a.raw_detail for a in actions]}
-        ev.update(kind=kind,plan=plan,target_rows=rows,wait_ms=0.,settled=False)
-        self.events.append(ev);self.current_stability=[];self.current_forward_stability={}
-        try:
-            image=self.capture(self.section+'-'+label);self.check_backpack(image,self.section)
-            image=self.stabilize_forward(image,self.section+'-'+label,self.section,released)
-            ev['forward_stability']=self.current_forward_stability
-            ev.update(settled=True,gesture_start_to_stable_ms=ms+now_ms(released))
-            return image,ev
-        except BaseException as exc:
-            ev['stability_error']=str(exc);ev['stability_checks']=self.current_stability
-            ev['forward_stability']=self.current_forward_stability
-            write(self.out/f'{self.section}-swipe-{summary["swipes"]:03d}-stability-error.json',ev)
-            raise
-        finally:
-            ev['stability_checks']=self.current_stability;ev['post_gesture_wall_ms']=now_ms(released)
+        with self.defer_capture_writes():
+            summary['swipes']+=1
+            params={'swipe_begin':begin,'swipe_end':end,**SCAN_SWIPE_TIMING}
+            with (self.out/f'{self.section}-swipe-{summary["swipes"]:03d}-claim.json').open('x',encoding='utf-8') as f:json.dump(params,f)
+            started=time.perf_counter();d=self.context.run_task('StarSwipeEndHoldCalibrationNative',swipe_pipeline(params));released=time.perf_counter();ms=now_ms(started)
+            if not d or not d.status.succeeded:raise RuntimeError('native swipe failed')
+            actions=[n.action for n in d.nodes if n.action]
+            if len(actions)!=1 or not actions[0].success:raise RuntimeError('one successful native Swipe required')
+            ev={'section':self.section,'swipe':summary['swipes'],'purpose':label,'params':params,'native_swipe_ms':ms,'raw_actions':[a.raw_detail for a in actions]}
+            ev.update(kind=kind,plan=plan,target_rows=rows,wait_ms=0.,settled=False)
+            self.events.append(ev);self.current_stability=[];self.current_forward_stability={}
+            try:
+                image=self.capture(self.section+'-'+label);self.check_backpack(image,self.section)
+                image=self.stabilize_forward(image,self.section+'-'+label,self.section,released)
+                ev['forward_stability']=self.current_forward_stability
+                ev.update(settled=True,gesture_start_to_stable_ms=ms+now_ms(released))
+                return image,ev
+            except BaseException as exc:
+                ev['stability_error']=str(exc);ev['stability_checks']=self.current_stability
+                ev['forward_stability']=self.current_forward_stability
+                write(self.out/f'{self.section}-swipe-{summary["swipes"]:03d}-stability-error.json',ev)
+                raise
+            finally:
+                ev['stability_checks']=self.current_stability;ev['post_gesture_wall_ms']=now_ms(released)
 
     def swipe_with_progress(self, summary, inventory, plan, label, before):
         """Retry a pending movement once; bottom probes use swipe_capture directly."""
@@ -678,8 +738,11 @@ class FullShadowSession:
         return summary
     def switch(self,section):
         self.progress('switch_'+section);node={'support':'星石背包-点击辅星','experience':'星石背包-点击经验星曜'}[section]
-        run_navigation_node(self.context,node,post_delay=1500);image=self.capture('selected-'+section);self.check_backpack(image,section)
-        return image if section=='experience' else self.stabilize(image,'selected-'+section,section)
+        run_navigation_node(self.context,node,post_delay=1500)
+        with nullcontext() if section == 'experience' else self.defer_capture_writes():
+            image = self.capture('selected-' + section)
+            self.check_backpack(image, section)
+            return image if section == 'experience' else self.stabilize(image, 'selected-' + section, section)
     def read_experience(self):
         self.section = 'experience'
         previous_capture = self.last_capture
@@ -710,7 +773,12 @@ class FullShadowSession:
             else:
                 self.progress('unified_navigation')
                 main=self.navigation_acceptance() if self.params.get('verify_navigation_routes',False) else self.prepare()
-                self.bag_ref=main;main=self.stabilize(main,'initial-main','main');main=self.read_bag(main);self.scan('main',main);support=self.switch('support');self.scan('support',support)
+                self.bag_ref = main
+                with self.defer_capture_writes():
+                    main = self.stabilize(main, 'initial-main', 'main')
+                main = self.read_bag(main)
+                self.scan('main', main)
+                self.scan('support', self.switch('support'))
                 FullShadowSession.resolve_pending_terminals(self)
                 self.read_experience()
             total=sum(len(v.items) for v in self.inventories.values())
@@ -720,10 +788,15 @@ class FullShadowSession:
                 self.bag['warnings'].append('bag_count_inventory_mismatch')
                 write(self.out/'bag-results.json',self.bag)
                 raise RuntimeError('game backpack count differs from complete scanned instance count')
+            self.flush_capture_writes()
             self.outcome='completed';self.progress('completed');return True
         except BaseException as exc:
             self.outcome='failed_stop'
             failure={'stage':self.stage,'section':self.section,'error':str(exc),'traceback':traceback.format_exc()}
+            try:
+                self.flush_capture_writes()
+            except Exception as write_error:
+                failure['capture_write_error'] = str(write_error)
             if isinstance(exc,BoundaryPositionError):
                 failure['position_evidence']=exc.evidence
             write(self.out/'error.json',failure)
@@ -734,6 +807,7 @@ class FullShadowSession:
                 self.store.save(self.pending)
             self.progress('failed_stop');return False
         finally:
+            self.capture_writer.shutdown()
             for summary in self.sections.values():summary.pop('_deadline',None)
             full=self.outcome=='completed' and all(self.sections.get(s,{}).get('complete',False) for s in ('main','support')) and 'bag_count_inventory_mismatch' not in self.bag['warnings']
             inventory={'schemaVersion':2,'mode':'local-shadow','complete':full,'sections':{s:{'complete':self.sections.get(s,{}).get('complete',False),'count':len(v.items),'items':v.items} for s,v in self.inventories.items()},'experience':experience_summary(self.experience),'bag':bag_summary(self.bag)}
