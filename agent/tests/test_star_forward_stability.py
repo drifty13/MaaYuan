@@ -148,10 +148,11 @@ class SwipeIntegrationTests(unittest.TestCase):
             self.assertEqual((params['duration'],params['end_hold'],params['begin'],params['end']),(600,600,[360,1000,1,1],[360,370,1,1]))
             self.assertEqual(clock.sleeps,[]);self.assertEqual(event['wait_ms'],0.)
             owner.stabilize_forward.assert_called_once();owner.stabilize.assert_not_called()
-    def test_recovery_compensation_and_confirmation_share_swipe_and_settling(self):
+    def test_recovery_correction_and_confirmation_share_swipe_and_settling(self):
         for label,mode,rows,touch,begin,end in (
             ('reverse','recovery',2,332,397,729),
-            ('name-compensation','compensation',0,36,1000,964),
+            ('known-overshoot','frontier_correction',0,62,388,450),
+            ('known-undershoot','frontier_correction',0,246,1000,754),
             ('bottom-confirmation','normal',4,630,1000,370),
             ('page','bridge',1,167,1000,833),
         ):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json,time,copy,math
 from pathlib import Path
+from statistics import median
 import cv2
 import numpy as np
 from utils.star_frame_stability import StabilityFrame
@@ -10,7 +11,7 @@ from utils.star_geometry import is_inside
 CALIBRATED_GAIN=((637/630)+(654/654))/2
 TARGET_FIRST_ROW_CENTER_PX = 390
 MAX_FORWARD_TOUCH_PX = 740
-MAX_FRONTIER_CORRECTION_PX = 190
+MAX_FRONTIER_REVERSE_PX = 190
 
 def layout(geometry):
     by_row={}
@@ -35,8 +36,16 @@ def validate_swipe(begin,end):
         raise ValueError('four-row swipe outside calibrated safe region')
 
 
-def plan_forward(geometry, *, frontier_offset=None):
-    """Plan a safe landing using the existing calibrated gain."""
+def _gain_window(samples):
+    if not samples:
+        return CALIBRATED_GAIN, CALIBRATED_GAIN - .025, CALIBRATED_GAIN + .025
+    gain = median(samples)
+    padding = .05 if len(samples) == 1 else .035
+    return gain, min(samples) - padding, max(samples) + padding
+
+
+def plan_forward(geometry, *, frontier_offset=None, unread_center=None, measured_gains=()):
+    """Place the first unread row inside the viewport at the measured response."""
     s = layout(geometry)
     pitch = s['median_pitch_px']
     groups = s['groups']
@@ -51,13 +60,12 @@ def plan_forward(geometry, *, frontier_offset=None):
                 for k in ('discRect','nameRect','levelRect')]
     top = min(v[0] for v in relative)
     bottom = max(v[1] for v in relative)
-    gain = CALIBRATED_GAIN
-    low, high = gain-.025, gain+.025
+    gain, low, high = _gain_window(measured_gains)
 
-    def safe_interval(offset, visible, minimum, maximum):
-        minimum = max(minimum, math.ceil((first+(offset+visible-1)*pitch+bottom
+    def safe_interval(center, visible, minimum, maximum):
+        minimum = max(minimum, math.ceil((center+(visible-1)*pitch+bottom
                                          -(bounds['y']+bounds['height']-4))/low))
-        maximum = min(maximum, math.floor((first+offset*pitch+top-(bounds['y']+4))/high))
+        maximum = min(maximum, math.floor((center+top-(bounds['y']+4))/high))
         return minimum, maximum
 
     if frontier_offset is None:
@@ -68,20 +76,25 @@ def plan_forward(geometry, *, frontier_offset=None):
             raise ValueError('frontier must follow three or four complete rows')
         options = [(frontier_offset, visible, 'frontier', 80, MAX_FORWARD_TOUCH_PX) for visible in (4, 3)]
     for offset, visible, mode, lower, upper in options:
-        minimum, maximum = safe_interval(offset, visible, lower, upper)
+        center = first+offset*pitch if unread_center is None else unread_center
+        minimum, maximum = safe_interval(center, visible, lower, upper)
         if minimum <= maximum:
             break
     else:
         raise ValueError('no safe forward or bridge swipe for the current geometry; checkpoint preserved')
 
     phase_adjustment = first - TARGET_FIRST_ROW_CENTER_PX
-    touch = max(minimum, min(maximum, round((offset*pitch+phase_adjustment)/gain)))
+    touch = max(minimum, min(maximum, round((center-TARGET_FIRST_ROW_CENTER_PX)/gain)))
     begin, end = forward_swipe_points(touch)
     plan = {'mode': mode, 'target_rows': offset if mode == 'bridge' else 4,
             'swipe_begin': begin, 'swipe_end': end,
             'touch_length_px': touch, 'calibrated_gain': gain, 'safe_touch_interval_px': [minimum,maximum],
             'first_row_phase_adjustment_px': phase_adjustment,
-            'landing_center_interval_px': [first+offset*pitch-touch*high,first+offset*pitch-touch*low]}
+            'landing_center_interval_px': [center-touch*high,center-touch*low]}
+    if measured_gains:
+        plan['measured_gain_bounds'] = [low, high]
+    if unread_center is not None:
+        plan['unread_center_px'] = unread_center
     if frontier_offset is not None:
         plan['expected_row_offset'] = offset
         if offset == 4 and touch >= 600:
@@ -92,6 +105,10 @@ def plan_forward(geometry, *, frontier_offset=None):
 def initial_forward_plan(geometry):
     s = layout(geometry)
     if len(s['groups']) >= 3 and all(len(row) == 4 for row in s['groups']):
+        last_row = s['groups'][-1][0]['rowIndex']
+        unread_center = observed_unread_center(geometry, last_row + 1)
+        if unread_center is not None and len(s['groups']) in (3, 4):
+            return plan_forward(geometry, frontier_offset=len(s['groups']), unread_center=unread_center)
         return plan_forward(geometry)
     # A short initial list still uses the existing normal swipe to probe the boundary.
     return {'mode': 'normal', 'target_rows': 4, 'swipe_begin': [360,1000], 'swipe_end': [360,370],
@@ -141,54 +158,6 @@ def _validate_grid(page):
     if len(rows)>1 and (not 145<=s['median_pitch_px']<=185 or any(abs(v-s['median_pitch_px'])>8 for v in s['row_pitches'])):
         raise ValueError('page row spacing is not a regular grid')
     return rows,s
-
-
-def name_compensation_candidate(page):
-    """Describe a four-row name-only obstruction without relaxing inventory validation."""
-    cards = page['geometry']['cards']
-    bounds = page['geometry']['profile']['contentBounds']
-    complete = {(r['row'], r['column']) for r in page['records']}
-    if not complete:
-        return None
-    start = min(row for row, _ in complete)
-    final = start + 3
-    first_three = {(row, col) for row in range(start, final) for col in range(4)}
-    positions = {(c['rowIndex'], c['columnIndex']): c for c in cards if start <= c['rowIndex'] <= final}
-    fourth = {(final, col) for col in range(4)}
-    if set(positions) != first_three | fourth or not first_three <= complete <= set(positions):
-        return None
-    clipped = []
-    bottom = bounds['y'] + bounds['height']
-    for key, card in positions.items():
-        if not all(is_inside(card[k], bounds) for k in ('discRect', 'levelRect')):
-            return None
-        name = card.get('originalNameRect', card['nameRect'])
-        if key in complete:
-            if card['completeness'] != 'complete' or not is_inside(card['nameRect'], bounds):
-                return None
-        elif (key not in fourth or card['completeness'] != 'partial_bottom'
-              or 'disc_or_ocr_roi_below_content_bottom' not in card.get('evidence', ())
-              or name['y'] < bounds['y'] or name['x'] < bounds['x']
-              or name['x']+name['width'] > bounds['x']+bounds['width']
-              or not 1 < name['y']+name['height']-bottom <= name['height']):
-            return None
-        else:
-            clipped.append(name)
-    if not clipped:
-        return None
-    centers = [np.mean([positions[row,col]['circle']['centerY'] for col in range(4)])
-               for row in range(start, final+1)]
-    pitches = np.diff(centers); pitch = np.median(pitches)
-    if not 145 <= pitch <= 185 or np.any(np.abs(pitches-pitch) > 8):
-        return None
-    return max(r['height'] for r in clipped)
-
-
-def name_compensation_swipe(name_height):
-    touch = math.ceil(name_height / CALIBRATED_GAIN)
-    return {'mode': 'compensation', 'target_rows': 0, 'swipe_begin': [360,1000],
-            'swipe_end': [360,1000-touch], 'touch_length_px': touch,
-            'target_content_shift_px': name_height, 'calibrated_gain': CALIBRATED_GAIN}
 
 
 def _tail_anchor(before,after,old,new):
@@ -372,39 +341,24 @@ def _page_for_rows(page, rows):
             'records': [record for record in page['records'] if record['row'] in rows]}
 
 
-def unanchored_edge_probe(page):
-    """Probe one obstructed edge only when strict validation would reject the page."""
-    try:
-        _validate_grid(page)
-    except ValueError:
-        pass
-    else:
-        return None
+def observed_unread_center(geometry, row):
+    cards = [card for card in geometry['cards'] if card['rowIndex'] == row]
+    columns = sorted(card['columnIndex'] for card in cards)
+    if columns and columns == list(range(len(columns))):
+        return _row_center(cards)
+    return None
 
-    cards = _geometry_rows(page)
-    if not cards:
-        return None
-    records = {}
-    for record in page['records']:
-        records.setdefault(record['row'], []).append(record)
-    bounds = page['geometry']['profile']['contentBounds']
-    edges = [(row, side) for row, group in cards.items()
-             if (side := _edge_problem(group, records.get(row, ()), bounds))]
-    if len(edges) != 1:
-        return None
-    row, side = edges[0]
-    if row != (min(cards) if side == 'top' else max(cards)):
-        return None
-    try:
-        _validate_grid(_page_for_rows(page, cards.keys() - {row}))
-    except ValueError:
-        return None
-    return -32 if side == 'top' else 32
+
+def has_clipped_bottom(page):
+    last_read = max((record['row'] for record in page['records']), default=-1)
+    return any(card['completeness'] == 'partial_bottom' and card['rowIndex'] >= last_read
+               for card in page['geometry']['cards'])
 
 
 def assess_frontier(previous, current, before, after, plan, *, previous_base, next_row):
     """Triage an edge landing before strict field and resulting inventory validation."""
-    if 'frontier_shift_bounds_px' not in plan:
+    clipped_bottom = has_clipped_bottom(current)
+    if not clipped_bottom and 'frontier_shift_bounds_px' not in plan:
         current_layout = layout(current['geometry'])
         expected = plan.get('landing_center_interval_px')
         if current_layout['four_rows_valid'] and len(current['records']) == 16:
@@ -452,11 +406,21 @@ def assess_frontier(previous, current, before, after, plan, *, previous_base, ne
             if 0 < len(columns) < 4 and columns == list(range(len(columns))):
                 return None  # The existing tail probes resolve a genuinely short final row.
         if (len(good_rows) == 4 and len(current['records']) == 16 and base == next_row
-                and 'frontier_shift_bounds_px' not in plan):
+                and not clipped_bottom and 'frontier_shift_bounds_px' not in plan):
             return None  # Keep the normal checked transition for an already complete landing.
         candidate = _page_for_rows(current, set(good_rows))
         _validate_grid(candidate)
-        return {**result, 'page': candidate, 'correction_px': 0, 'reason': 'contiguous_new_rows'}
+        next_unread = local_frontier + len(good_rows)
+        following = card_rows.get(next_unread, ())
+        next_center = observed_unread_center(current['geometry'], next_unread)
+        if next_center is not None:
+            projected = _row_center(card_rows[good_rows[-1]]) + pitch
+            if abs(next_center - projected) > 8:
+                next_center = projected
+        return {**result, 'page': candidate, 'correction_px': 0, 'reason': 'contiguous_new_rows',
+                'next_unread_center_px': next_center,
+                'next_row_clipped_bottom': len(following) == 4 and any(
+                    card['completeness'] == 'partial_bottom' for card in following)}
     if edge is None:
         return result
     correction = frontier_center - TARGET_FIRST_ROW_CENTER_PX
@@ -464,14 +428,62 @@ def assess_frontier(previous, current, before, after, plan, *, previous_base, ne
     return {**result, 'correction_px': correction, 'reason': f'{edge}_obstruction'}
 
 
-def frontier_correction_swipe(correction_px):
-    touch = min(MAX_FRONTIER_CORRECTION_PX, max(24, math.ceil(abs(correction_px) / CALIBRATED_GAIN)))
+def frontier_correction_swipe(correction_px, measured_gains=()):
     if correction_px > 0:
-        begin, end = [360, 1000], [360, 1000 - touch]
+        gain, _, high = _gain_window(measured_gains)
+        # Aim at the unread row with a whole swipe. Leave extra room above it
+        # if the touch response is at the high end of the measured range.
+        reach = max(80, math.floor((correction_px + 20) / high))
+        touch = min(MAX_FORWARD_TOUCH_PX, reach, max(80, round(correction_px / gain)))
+        begin, end = forward_swipe_points(touch)
+        limit = min(MAX_FORWARD_TOUCH_PX, reach)
     else:
+        touch = min(MAX_FRONTIER_REVERSE_PX, max(24, math.ceil(-correction_px / CALIBRATED_GAIN)))
         begin, end = [360, 388], [360, 388 + touch]
+        limit = MAX_FRONTIER_REVERSE_PX
     return {'mode': 'frontier_correction', 'target_rows': 0, 'swipe_begin': begin,
-            'swipe_end': end, 'touch_length_px': touch, 'target_content_shift_px': correction_px}
+            'swipe_end': end, 'touch_length_px': touch, 'target_content_shift_px': correction_px,
+            'maximum_retry_touch_px': limit}
+
+
+def retry_swipe(plan):
+    """Choose a different bounded amplitude without changing swipe direction."""
+    touch = plan['touch_length_px']
+    begin, end = plan['swipe_begin'], plan['swipe_end']
+    mode = plan['mode']
+    reverse = end[1] > begin[1]
+    lower, upper = plan.get('safe_touch_interval_px', (80, MAX_FORWARD_TOUCH_PX))
+    if mode == 'bridge':
+        upper = min(upper, 599)
+    elif mode == 'recovery':
+        upper = min(1040 - begin[1], touch + 64)
+    elif mode == 'frontier_correction':
+        lower = 24 if reverse else 80
+        upper = plan['maximum_retry_touch_px']
+    step = min(64, max(24, round(touch * .12)))
+    # Shortening by one step is safe when there is no room for a longer trial:
+    # the first unread row cannot move farther above the viewport.
+    alternate = min(touch+step, upper) if upper-touch >= 16 else max(lower, touch-step)
+    if alternate == touch:
+        alternate = max(24 if reverse else 80, touch-step)
+    if alternate == touch:
+        alternate = upper
+    if alternate == touch:
+        return None
+    if reverse:
+        end = [begin[0], begin[1] + alternate]
+    else:
+        begin, end = forward_swipe_points(alternate)
+    retry = {**plan, 'swipe_begin': begin, 'swipe_end': end, 'touch_length_px': alternate,
+             'retry_of_touch_px': touch}
+    if mode == 'normal' and alternate < 600:
+        retry['mode'] = 'frontier'
+    if 'landing_center_interval_px' in retry:
+        low, high = retry.get('measured_gain_bounds', (CALIBRATED_GAIN-.025, CALIBRATED_GAIN+.025))
+        left, right = retry['landing_center_interval_px']
+        delta = alternate-touch
+        retry['landing_center_interval_px'] = [left-delta*high, right-delta*low]
+    return retry
 
 
 class BoundaryPositionError(ValueError):
@@ -602,8 +614,9 @@ def classify_scan_transition(previous, current, before, after, plan, *, extra_to
         touch = plan['touch_length_px'] + extra_touch
         offsets = []
         if pitch is not None:
-            low = touch * (CALIBRATED_GAIN - .10) - 6
-            high = touch * (CALIBRATED_GAIN + .10) + 6
+            measured_low, measured_high = plan.get('measured_gain_bounds', (CALIBRATED_GAIN, CALIBRATED_GAIN))
+            low = touch * min(CALIBRATED_GAIN - .10, measured_low) - 6
+            high = touch * max(CALIBRATED_GAIN + .10, measured_high) + 6
             phase = prior['row_centers'][0] - first
             offsets = list(range(max(0, math.ceil((low-phase)/pitch)), math.floor((high-phase)/pitch)+1))
         if offsets == [plan.get('expected_row_offset', plan['target_rows'])]:
@@ -646,6 +659,31 @@ def verify_recovery(previous, unresolved, recovery, before, after, reverse, *, f
             {'checkpoint_to_reverse': left_evidence, 'reverse_to_pending': right_evidence,
              'candidates': candidates})
     return candidates[0]
+
+
+def verify_recovery_anchor(previous, current, before, after, *, previous_base, forward_touch, reverse_touch):
+    """Recover a verified window when the suspect page cannot safely be merged."""
+    pitch = layout(previous['geometry'])['median_pitch_px']
+    bounds = (-reverse_touch * 1.5 - 10, forward_touch * 1.5 + 10)
+    rows = _geometry_rows(current)
+    position = (_frontier_position(previous, current, before, after,
+                                  {'frontier_shift_bounds_px': bounds, 'touch_length_px': forward_touch},
+                                  previous_base, pitch) if pitch and rows else None)
+    if position is None:
+        raise BoundaryPositionError('position recovery could not anchor the new screenshot; checkpoint preserved',
+                                    {'previous_base': previous_base, 'shift_bounds_px': list(bounds)})
+    by_row = {}
+    for record in current['records']:
+        by_row.setdefault(record['row'], []).append(record)
+    usable = {row for row, records in by_row.items()
+              if sorted(record['column'] for record in records) == [0, 1, 2, 3]
+              and all(_required_fields_valid(record) for record in records)}
+    projected = _page_for_rows(current, usable)
+    verified_rows, _ = _validate_grid(projected)
+    if len(verified_rows) < 3:
+        raise ValueError('position recovery did not expose three verified rows; checkpoint preserved')
+    base = position[0] + min(usable) - min(rows)
+    return projected, base, position[1]
 
 
 def recovery_swipe(geometry,predecessor,*,target_rows):
@@ -713,7 +751,10 @@ class PositionInventory:
             self.accept_normal(page)
             return {'new_count': 16, 'duplicate_count': 0, 'final_count': len(self.items),
                     'physical_base': base, 'row_offset': offset}
-        return self._accept_at(page, base, offset)
+        return self._accept_at(page, base, offset, tail=False)
+
+    def accept_recovery_anchor(self, page, base):
+        return self._accept_at(page, base, base - self.last_base, tail=False)
 
     def _merge_footprint(self,page,base):
         # base is the physical first COMPLETE row. Keep source geometry indices
@@ -749,21 +790,23 @@ class PositionInventory:
         return {'row_offset':row_offset,'duplicate_count':len(duplicates),'new_count':len(new),
                 'section_count':len(self.items)+len(new)}
 
-    def _merge_at(self,page,base,row_offset):
+    def _merge_at(self,page,base,row_offset,*,tail=True):
         duplicates,new,last=self._merge_footprint(page,base)
-        for r,row in new:self._append(r,row,True)
+        for r,row in new:self._append(r,row,tail)
         self.observation_count+=len(page['records']);self.next_row=last+1
         result={'sourceImageId':page['sourceImageId'],'physical_base':base,'row_offset':row_offset,'duplicate_count':len(duplicates),'new_count':len(new),
                 'duplicates':duplicates,'final_count':len(self.items)}
-        self.tail_diagnostics.append(result);return result
+        if tail:
+            self.tail_diagnostics.append(result)
+        return result
     def merge_terminal(self,page,row_offset):
         _validate_grid(page)
         if self.last_page is None:raise ValueError('no predecessor for terminal merge')
         base=self.last_base+row_offset
         return self._accept_at(page,base,row_offset)
 
-    def _accept_at(self,page,base,row_offset):
-        result=self._merge_at(page,base,row_offset)
+    def _accept_at(self,page,base,row_offset,*,tail=True):
+        result=self._merge_at(page,base,row_offset,tail=tail)
         self.last_page=page;self.last_base=base
         return result
 

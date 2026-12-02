@@ -207,7 +207,7 @@ class ScanControlTests(unittest.TestCase):
   from custom.action.star_full_local_ocr_shadow import FullShadowSession
   lookup={id(im):p for p,im in pairs};frames=iter(swipes);saved=[];gestures=[]
   owner=SimpleNamespace(inventories={'main':PositionInventory('main')},sections={},
-   progress=lambda stage:None,last_capture={'file':'unit.png'},compensation_checkpoints=set())
+   progress=lambda stage:None,last_capture={'file':'unit.png'})
   def recognize(im,sid):
    page=copy.deepcopy(lookup[id(im)]);page['sourceImageId']=sid;return page
   def swipe(summary,plan,label):
@@ -215,7 +215,6 @@ class ScanControlTests(unittest.TestCase):
   owner.recognize=recognize;owner.swipe_capture=swipe
   owner.save_page=lambda page,*args:saved.append(copy.deepcopy(page))
   owner.confirm_bottom=MethodType(FullShadowSession.confirm_bottom,owner)
-  owner.compensate_name=MethodType(FullShadowSession.compensate_name,owner)
   return owner,saved,gestures
 
  def test_calibrated_planner_prefers_safe_four_rows_then_bridge(self):
@@ -249,10 +248,11 @@ class ScanControlTests(unittest.TestCase):
   self.assertEqual(result['final_count'],48)
   self.assertEqual([p['next_swipe_plan']['calibrated_gain'] for p in saved if 'next_swipe_plan' in p],
                    [rows.CALIBRATED_GAIN]*2)
-  self.assertEqual(gestures[2][0],gestures[3][0])
+  self.assertNotEqual(gestures[2][0]['touch_length_px'], gestures[3][0]['touch_length_px'])
+  self.assertEqual(gestures[3][0]['retry_of_touch_px'], gestures[2][0]['touch_length_px'])
   self.assertTrue(all('next_swipe_plan' not in p for p in saved[-2:]))
 
- def test_three_verified_new_rows_continue_without_a_compensation_swipe(self):
+ def test_three_verified_new_rows_retarget_the_observed_fourth_row(self):
   initial, clipped, next_page = synthetic_page(0,425), synthetic_page(4,453), synthetic_page(7,392)
   for part in ('nameRect', 'levelRect', 'discRect'):
    with self.subTest(part=part):
@@ -264,36 +264,60 @@ class ScanControlTests(unittest.TestCase):
     self.assertEqual((saved[1]['acceptance']['new_count'],saved[1]['acceptance']['physical_base']),(12,4))
     self.assertEqual((gestures[1][0]['target_rows'],gestures[1][0]['expected_row_offset']),(4,3))
     self.assertEqual((saved[2]['acceptance']['new_count'],saved[2]['acceptance']['physical_base']),(16,7))
-    self.assertFalse(any('correction' in plan['mode'] or plan['mode']=='compensation' for plan,_ in gestures))
+    self.assertEqual(gestures[1][0]['unread_center_px'], 954)
+    measured = saved[1]['frontier']['shift_px'] / gestures[0][0]['touch_length_px']
+    self.assertAlmostEqual(gestures[1][0]['calibrated_gain'], measured)
+    self.assertEqual(saved[1]['frontier']['accepted_rows'], [4, 6])
+    self.assertEqual(saved[1]['frontier']['first_unread_row'], 7)
+    self.assertTrue(all(plan['mode'] in ('frontier', 'normal') for plan, _ in gestures))
+    self.assertTrue(all(not item['fromTail'] for item in owner.inventories['main'].items[16:28]))
 
- def test_verified_compensation_with_no_measured_movement_stops_before_committing(self):
+ def test_overshoot_uses_a_small_reverse_and_changes_amplitude_only_once(self):
   initial, edge = synthetic_page(0,425), synthetic_page(4,453)
-  owner,_,gestures = self.owner([initial,edge],[edge[1],edge[1]])
-  unchanged = {'physical_base':4,'shift_px':640,'frontier_center_px':329,'page':None,
-               'correction_px':-32,'reason':'top_obstruction'}
-  with patch.object(action,'assess_frontier',side_effect=[unchanged,unchanged]):
-   with self.assertRaisesRegex(RuntimeError,'correction did not move the list'):
+  owner,_,gestures = self.owner([initial,edge],[edge[1],edge[1],edge[1]])
+  position = {'physical_base':4,'shift_px':640,'frontier_center_px':329,'page':None,
+              'correction_px':-61,'reason':'top_obstruction'}
+  with patch.object(action,'assess_frontier',return_value=position):
+   with self.assertRaisesRegex(rows.BoundaryPositionError,'list did not move') as stopped:
     FullShadowSession.scan(owner,'main',initial[1])
-  self.assertEqual([plan['mode'] for plan,_ in gestures],['normal','frontier_correction'])
-  self.assertEqual(len(owner.inventories['main'].items),16)
+  self.assertEqual([plan['mode'] for plan,_ in gestures],['normal','frontier_correction','frontier_correction'])
+  first, retry = [plan for plan, _ in gestures[1:]]
+  self.assertTrue(all(plan['swipe_end'][1] > plan['swipe_begin'][1] for plan in (first, retry)))
+  self.assertNotEqual(first['touch_length_px'], retry['touch_length_px'])
+  self.assertLess(retry['touch_length_px'], 167)
+  self.assertEqual(stopped.exception.evidence['first_unread_row'], 4)
+  self.assertEqual(len(owner.inventories['main'].items), 16)
 
- def test_unanchored_edge_probes_once_in_the_matching_direction_without_committing(self):
-  initial = synthetic_page(0,425)
-  for first, row, direction in ((329,0,-1),(453,3,1)):
-   with self.subTest(direction=direction):
-    edge = synthetic_page(4,first)
-    record = next(record for record in edge[0]['records'] if (record['row'],record['column'])==(row,2))
-    record['resolved']['name'] = None
-    owner,saved,gestures = self.owner([initial,edge],[edge[1],edge[1]])
-    with patch.object(action,'assess_frontier',return_value=None):
-     with self.assertRaisesRegex(RuntimeError,'position unconfirmed after correction'):
-      FullShadowSession.scan(owner,'main',initial[1])
-    correction = gestures[1][0]
-    self.assertEqual(len(gestures),2)
-    self.assertEqual(correction['mode'],'frontier_correction')
-    self.assertEqual(correction['target_content_shift_px'],direction*32)
-    self.assertEqual(saved[1]['status'],'frontier_correction_required')
-    self.assertEqual(len(owner.inventories['main'].items),16)
+ def test_unknown_grid_position_recovers_two_rows_without_merging_the_suspect_page(self):
+  initial, suspect = synthetic_page(0,425), synthetic_page(4,453)
+  recovered, final = synthetic_page(2,390), synthetic_page(6,400)
+  suspect[0]['records'][0]['resolved']['name'] = None
+  owner,saved,gestures = self.owner([initial,suspect,recovered,final],
+      [suspect[1],recovered[1],final[1],final[1],final[1]])
+  owner.recover_position = MethodType(FullShadowSession.recover_position, owner)
+  owner.recovery_checkpoints=set();owner.position_recoveries=[];owner.events=[]
+  with tempfile.TemporaryDirectory() as directory:
+   owner.out = Path(directory)
+   with patch.object(action,'assess_frontier',return_value=None):
+    result = FullShadowSession.scan(owner,'main',initial[1])
+  recovery = gestures[1][0]
+  self.assertEqual((recovery['mode'], recovery['target_rows']), ('recovery', 2))
+  self.assertEqual(saved[1]['status'], 'recovery_required')
+  self.assertEqual(saved[2]['acceptance']['new_count'], 8)
+  self.assertTrue(result['complete'])
+  self.assertEqual(result['final_count'], 40)
+
+ def test_a_stalled_forward_retry_can_resume_without_losing_the_pending_row(self):
+  initial, clipped, final = synthetic_page(0,425), synthetic_page(4,453), synthetic_page(7,392)
+  after = (with_name_obstruction(clipped[0]), clipped[1])
+  owner,saved,gestures = self.owner([initial,after,final],
+      [clipped[1],clipped[1],final[1],final[1],final[1]])
+  result = FullShadowSession.scan(owner,'main',initial[1])
+  self.assertTrue(result['complete'])
+  self.assertEqual(result['motion_retries'], 1)
+  self.assertEqual([label for _,label in gestures[:3]], ['page-001','page-002','page-002-retry'])
+  self.assertNotEqual(gestures[1][0]['touch_length_px'], gestures[2][0]['touch_length_px'])
+  self.assertEqual((saved[2]['acceptance']['physical_base'], result['final_count']), (7,44))
 
  def test_confirmation_that_advances_resumes_at_the_verified_frontier(self):
   initial, clipped, next_page = synthetic_page(0,425), synthetic_page(4,453), synthetic_page(7,392)
@@ -326,11 +350,14 @@ class ScanControlTests(unittest.TestCase):
   for card in last[0]['geometry']['cards']:
    if card['rowIndex']==4:
     card['completeness']='partial_bottom'
-  owner,_,gestures=self.owner([initial,last],[last[1],last[1]])
-  with self.assertRaisesRegex(RuntimeError,'stationary frontier still contains an unconfirmed row'):
+  owner,_,gestures=self.owner([initial,last],[last[1],last[1],last[1]])
+  with self.assertRaisesRegex(rows.BoundaryPositionError,'list did not move') as stopped:
    FullShadowSession.scan(owner,'main',initial[1])
   self.assertEqual(len(owner.inventories['main'].items),28)
-  self.assertEqual(len(gestures),2)
+  self.assertEqual(len(gestures),3)
+  self.assertEqual(stopped.exception.evidence['accepted_rows'], [0, 6])
+  self.assertEqual(stopped.exception.evidence['first_unread_row'], 7)
+  self.assertNotEqual(gestures[-1][0]['touch_length_px'], gestures[-2][0]['touch_length_px'])
   self.assertFalse(owner.sections['main']['complete'])
 
 class LoopTests(unittest.TestCase):
