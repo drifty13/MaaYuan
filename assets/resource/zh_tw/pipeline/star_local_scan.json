@@ -30,9 +30,5 @@
   "星石背包筛选-关闭": {
     "recognition": { "type": "DirectHit", "param": { "roi": [677, 400, 13, 16] } },
     "action": "Click"
-  },
-  "星石背包筛选-重置": {
-    "recognition": { "type": "DirectHit", "param": { "roi": [189, 737, 44, 22] } },
-    "action": "Click"
   }
 }

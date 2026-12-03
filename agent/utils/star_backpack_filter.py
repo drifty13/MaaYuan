@@ -45,7 +45,6 @@ class BackpackQualityFilter:
         self.context = context
         self.capture = capture
         self.check_backpack = check_backpack
-        self.restore_required = False
 
     def _wait(self, label, ready):
         deadline = time.monotonic() + TAB_READY_TIMEOUT_S
@@ -74,47 +73,24 @@ class BackpackQualityFilter:
             return True
         return self._wait(label, ready)
 
-    def apply_orange(self):
-        image = self._open('main')
+    def apply_orange(self, section):
+        image = self._open(section)
         if filter_selection(image):
             self._click('关闭')
             raise RuntimeError('star backpack filter was already active after entering')
-        self.restore_required = True
         self._click('橙色')
-        self._wait('filter-main-orange', lambda image: filter_selection(image) == ORANGE_SELECTION)
+        self._wait(f'filter-{section}-orange', lambda image: filter_selection(image) == ORANGE_SELECTION)
         self._click('确认')
-        return self._backpack_ready('filter-main-applied', 'main')
-
-    def restore(self):
-        image = self.capture('filter-restore-start')
-        if filter_selection(image) is None:
-            section = self._selected_tab(image)
-            if section is None:
-                raise RuntimeError('star backpack identity unconfirmed during filter reset')
-            self._open(section)
-        self._click('重置')
-        self._wait('filter-cleared', lambda image: filter_selection(image) == frozenset())
-        self._click('确认')
-        self._wait('filter-restored', self._selected_tab)
-        self.restore_required = False
-
-    def _selected_tab(self, image):
-        for section in ('main', 'support'):
-            try:
-                self.check_backpack(image, section)
-            except RuntimeError:
-                continue
-            return section
-        return None
+        return self._backpack_ready(f'filter-{section}-applied', section)
 
 
-def filtered_top_fits_in_view(image, geometry):
+def initial_list_fits_in_view(image, geometry):
     """Prove an empty or short list from the known top after the tab is ready."""
     cards = geometry['cards']
     grid = layout(geometry)
     if cards and (not grid['row_centers'] or abs(grid['row_centers'][0] - 357) > 15
                   or any(card['completeness'] == 'partial_top' for card in cards)):
-        raise RuntimeError('filtered backpack did not start at the first row')
+        raise RuntimeError('star backpack did not start at the first row')
     if len(cards) > 12 or any(card['completeness'] != 'complete' for card in cards):
         return False
     occupied = {(c['rowIndex'], c['columnIndex']) for c in cards}
@@ -125,5 +101,5 @@ def filtered_top_fits_in_view(image, geometry):
             if (row, column) not in occupied:
                 region = image[y - 27:min(y + 27, 1040), x - 28:x + 28]
                 if (region.max(axis=2) > 125).mean() > .12:
-                    raise RuntimeError('filtered short list has unaccounted card-sized content')
+                    raise RuntimeError('short star list has unaccounted card-sized content')
     return True

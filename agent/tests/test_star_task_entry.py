@@ -33,13 +33,22 @@ class TaskEntryTests(unittest.TestCase):
         self.assertEqual([c['name'] for c in cases],['剧情速读','密探赠礼薅五铢钱','使用兑换码','采集密探信息','自动识别背包','星石背包整理'])
         self.assertEqual(cases[-1]['option'], ['只扫描橙星', '星石识别诊断'])
         self.assertEqual(cases[-1]['pipeline_override'], {'百宝箱启动': {'next': ['星石采集启动']}})
-        orange_switch = current['option']['只扫描橙星']
-        self.assertEqual(orange_switch['type'], 'switch')
-        self.assertEqual(orange_switch['default_case'], 'No')
-        self.assertEqual(orange_switch['cases'], [
-            {'name': 'No', 'pipeline_override': {}},
-            {'name': 'Yes', 'pipeline_override': {'星石采集启动': {'next': ['星石本地OCR-扫描']}}},
-        ])
+        scan_range = current['option']['只扫描橙星']
+        self.assertEqual(scan_range['label'], '扫描范围')
+        self.assertEqual(scan_range['type'], 'select')
+        self.assertEqual(scan_range['default_case'], '完整背包（同步）')
+        full, orange, purple_main = scan_range['cases']
+        self.assertEqual((full['name'], orange['name'], purple_main['name']),
+                         ('完整背包（同步）', '仅橙星（本地）', '橙星＋紫色主星（本地）'))
+        self.assertEqual(full['pipeline_override'], {})
+        local_route = {'星石采集启动': {'next': ['星石本地OCR-扫描']}}
+        self.assertEqual(orange['pipeline_override'], local_route)
+        self.assertEqual(purple_main['pipeline_override'], {
+            **local_route,
+            '星石本地OCR-扫描': {'action': {'type': 'Custom', 'param': {
+                'custom_action': 'StarScanLocal', 'custom_action_param': {'scope': 'orange_with_purple_main'},
+            }}},
+        })
         for resource in ('base', 'zh_tw'):
             guide = json.loads((ROOT/f'assets/resource/{resource}/pipeline/star_local_ocr_guide.json').read_text(encoding='utf-8'))
             self.assertEqual(guide['星石采集启动']['next'], ['星石本地OCR-完整背包'])
@@ -303,7 +312,8 @@ class TabSwitchTests(unittest.TestCase):
     def test_both_resources_tabs_are_direct_clicks_without_navigation_chains(self):
         for bundle in ('base','zh_tw'):
             nodes=json.loads((ROOT/f'assets/resource/{bundle}/pipeline/star_local_ocr_navigation.json').read_text(encoding='utf-8'))
-            for name,roi in (('星石背包-点击辅星',[320,215,80,40]),('星石背包-点击经验星曜',[500,215,120,40])):
+            for name,roi in (('星石背包-点击主星',[120,215,80,40]),('星石背包-点击辅星',[320,215,80,40]),
+                             ('星石背包-点击经验星曜',[500,215,120,40])):
                 node=nodes[name];self.assertEqual(node['recognition']['param']['roi'],roi);self.assertEqual(node['recognition']['type'],'DirectHit');self.assertEqual(node['action']['type'],'Click');self.assertEqual(node.get('next',[]),[]);self.assertEqual(node.get('on_error',[]),['stop'])
     def test_runtime_tab_call_cannot_chain_next_or_error_navigation(self):
         s,calls=owner(frame('experience', 'experience'));FullShadowSession.switch(s,'experience');override=calls[0][1][calls[0][0]]
