@@ -19,7 +19,9 @@ from utils.star_bag_ocr import recognize_bag,empty_bag,bag_summary
 from utils import logger
 from utils.star_swipe_calibration import swipe_pipeline
 from utils.star_frame_stability import NameStability, glyph_motion
-from utils.star_backpack_navigation import prepare_star_backpack_entry,identify_star_entry,run_navigation_node
+from utils.star_backpack_navigation import (
+    identify_star_entry, prepare_star_backpack_entry, run_navigation_node, wait_for_backpack_tab,
+)
 from utils.star_four_row_inventory import (
     BoundaryPositionError, MAX_FORWARD_TOUCH_PX, PageStore, PositionInventory,
     assess_frontier, classify_boundary,
@@ -148,7 +150,9 @@ class FullShadowSession:
             run_navigation_node(self.context,'返回主界面');image=self.capture('provision-home')
             if identify_star_entry(self.context,image)!='home':raise RuntimeError('cannot provision supported home navigation case')
             image=self.prepare()
-        if {x['start'] for x in self.navigation if x['success']}!={'home','backpack','observatory'}:raise RuntimeError('three supported navigation routes not verified')
+        verified = {route['start'] for route in self.navigation if route['success']}
+        if not {'home', 'backpack', 'observatory'}.issubset(verified):
+            raise RuntimeError('three supported navigation routes not verified')
         self.bag_ref=image;return image
     def check_backpack(self,image,section):
         # Identity of title and selected Tab only. Never compares list contents to a top image.
@@ -750,11 +754,12 @@ class FullShadowSession:
         summary.update(final_count=len(v.items),raw_observations=v.observation_count,tail_duplicates=sum(x['duplicate_count'] for x in v.tail_diagnostics),tail_new=sum(x['new_count'] for x in v.tail_diagnostics),section_wall_ms=now_ms(started));summary.pop('_deadline',None)
         return summary
     def switch(self,section):
-        self.progress('switch_'+section);node={'support':'星石背包-点击辅星','experience':'星石背包-点击经验星曜'}[section]
-        run_navigation_node(self.context,node,post_delay=1500)
+        self.progress('switch_' + section)
+        node = {'support': '星石背包-点击辅星', 'experience': '星石背包-点击经验星曜'}[section]
+        previous_gray = self.settled_frame.gray if self.settled_frame is not None else None
+        run_navigation_node(self.context, node, post_delay=0)
         with nullcontext() if section == 'experience' else self.defer_capture_writes():
-            image = self.capture('selected-' + section)
-            self.check_backpack(image, section)
+            image = wait_for_backpack_tab(self.capture, self.check_backpack, section, previous_gray)
             return image if section == 'experience' else self.stabilize(image, 'selected-' + section, section)
     def read_experience(self):
         self.section = 'experience'
