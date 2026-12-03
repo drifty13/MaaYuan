@@ -9,7 +9,6 @@ import time
 import cv2
 import numpy as np
 
-from utils.star_experience_geometry import experience_search_bounds
 from utils.star_frame_stability import LIST_HEIGHT, LIST_WIDTH, LIST_X, LIST_Y
 from utils.star_geometry import create_screenshot_profile, refine_star_content_bounds
 from utils.star_grid_geometry import build_card_candidates, find_circle_proposals
@@ -81,30 +80,22 @@ def _previous_list_visible(image, previous_gray):
     return float(scores.max()) >= .99
 
 
-def _tab_has_visible_items(image, section):
+def _support_has_visible_items(image):
     base = create_screenshot_profile(image)
     circles = find_circle_proposals(image, base)
     profile = refine_star_content_bounds(base, layout_hint='maayuan_mumu')
-    cards = [card for card in build_card_candidates(circles, profile)
-             if card['completeness'] == 'complete']
-    if section == 'support':
-        return bool(cards and cards[0]['columnIndex'] == 0)
-
-    # Experience icons form one left-packed row with at most three columns.
-    if cards and any(card['rowIndex'] != cards[0]['rowIndex'] or card['columnIndex'] > 2 for card in cards):
-        return False
-    bounds = experience_search_bounds(profile, None)
-    first_column_right = bounds['x'] + bounds['width'] / 4
-    return any(bounds['x'] <= circle['centerX'] - circle['radius']
-               and circle['centerX'] <= first_column_right
-               and bounds['y'] <= circle['centerY'] - circle['radius']
-               and circle['centerY'] + circle['radius'] <= bounds['y'] + bounds['height']
-               for circle in circles)
+    cards = build_card_candidates(circles, profile)
+    first = next((card for card in cards if card['completeness'] == 'complete'), None)
+    return first is not None and first['columnIndex'] == 0
 
 
 def wait_for_backpack_tab(capture, check_identity, section, previous_gray):
     """Wait for the selected tab and its rendered contents after one click."""
     start = time.monotonic()
+    # Experience icons can be visible before the tab animation finishes and
+    # their colors are reliable. Keep the established render delay for this tab.
+    if section == 'experience':
+        time.sleep(TAB_RENDER_GRACE_S)
     label = f'selected-{section}'
     attempt = 0
     reason = 'no confirmed frame'
@@ -120,7 +111,7 @@ def wait_for_backpack_tab(capture, check_identity, section, previous_gray):
             # An empty view can be a loading frame. Keep the old grace period
             # when there is no positive item evidence or no previous frame.
             elif (time.monotonic() - start >= TAB_RENDER_GRACE_S
-                  or (previous_gray is not None and _tab_has_visible_items(image, section))):
+                  or (section == 'support' and previous_gray is not None and _support_has_visible_items(image))):
                 return image
             else:
                 reason = 'the selected tab contents have not rendered'

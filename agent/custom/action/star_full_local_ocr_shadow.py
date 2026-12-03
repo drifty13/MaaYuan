@@ -492,6 +492,13 @@ class FullShadowSession:
                 plan = plan_forward(page['geometry'], frontier_offset=offset,
                                     measured_gains=summary.get('forward_gain_samples', ()))
                 page['next_swipe_plan']=plan
+            elif 'unread_center_px' in plan:
+                # A short last row can finish the previous unread-row plan. Reuse
+                # the gesture for a bottom probe without requiring further movement.
+                landing_keys = {'unread_center_px', 'expected_row_offset', 'landing_center_interval_px',
+                                'first_row_phase_adjustment_px'}
+                plan = {key: value for key, value in plan.items() if key not in landing_keys}
+                page['next_swipe_plan'] = plan
         if page['status']=='accepted':summary['normal_pages']+=1
         if raw_page is not None:
             raw_page.update(status=page['status'], acceptance=transition)

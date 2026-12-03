@@ -272,6 +272,28 @@ class ScanControlTests(unittest.TestCase):
     self.assertTrue(all(plan['mode'] in ('frontier', 'normal') for plan, _ in gestures))
     self.assertTrue(all(not item['fromTail'] for item in owner.inventories['main'].items[16:28]))
 
+ def test_short_tail_consumes_the_unread_row_target_before_bottom_confirmation(self):
+  initial = synthetic_page(0, 425)
+  clipped = synthetic_page(4, 453)
+  after = (with_name_obstruction(clipped[0]), clipped[1])
+  tail = synthetic_page(5, 433, (4, 4, 4, 2))
+  stationary = (tail[0], np.minimum(tail[1], 254) + 1)
+  final = (tail[0], np.maximum(tail[1], 1) - 1)
+  owner, saved, gestures = self.owner(
+      [initial, after, tail, stationary, final], [clipped[1], tail[1], stationary[1], final[1]],
+  )
+  result = FullShadowSession.scan(owner, 'main', initial[1])
+  self.assertTrue(result['complete'])
+  self.assertEqual((result['final_count'], result['bottom_attempts'], result['recovery_attempts']), (34, 1, 0))
+  self.assertEqual(result.get('motion_retries', 0), 0)
+  self.assertEqual([label for _, label in gestures], ['page-001', 'page-002', 'page-003', 'bottom-confirmation'])
+  self.assertIn('unread_center_px', gestures[1][0])
+  self.assertNotIn('unread_center_px', gestures[2][0])
+  self.assertEqual(gestures[2][0]['touch_length_px'], gestures[1][0]['touch_length_px'])
+  self.assertEqual(gestures[3][0]['retry_of_touch_px'], gestures[2][0]['touch_length_px'])
+  self.assertEqual(saved[2]['acceptance']['new_count'], 6)
+  self.assertEqual([page['scan_transition']['state'] for page in saved[-2:]], ['NO_MOVE_CANDIDATE'] * 2)
+
  def test_overshoot_uses_a_small_reverse_and_changes_amplitude_only_once(self):
   initial, edge = synthetic_page(0,425), synthetic_page(4,453)
   owner,_,gestures = self.owner([initial,edge],[edge[1],edge[1],edge[1]])

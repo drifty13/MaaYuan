@@ -231,7 +231,7 @@ class TabSwitchTests(unittest.TestCase):
         self.assertIs(session.stabilize.call_args.args[0], image)
         self.assertEqual(self.elapsed, 0)
 
-    def test_experience_reads_visible_content_without_running_list_stability(self):
+    def test_experience_waits_for_rendering_before_capturing_visible_items(self):
         image = frame('experience', 'experience')
         session, calls = owner(image)
         self.assertIs(FullShadowSession.switch(session, 'experience'), image)
@@ -240,7 +240,7 @@ class TabSwitchTests(unittest.TestCase):
         session.capture.assert_called_once_with('selected-experience')
         session.stabilize.assert_not_called()
         session.prepare.assert_not_called()
-        self.assertEqual(self.elapsed, 0)
+        self.assertEqual(self.elapsed, nav.TAB_RENDER_GRACE_S)
 
     def test_selected_highlight_with_old_or_blank_contents_waits_for_new_items(self):
         for section, contents in (('support', 'new_grid'), ('experience', 'experience')):
@@ -250,11 +250,18 @@ class TabSwitchTests(unittest.TestCase):
                 session, calls = owner(image)
                 stale = frame(section, 'old_grid')
                 stale[285:1030] = (stale[285:1030] * .85).astype(np.uint8)
-                session.capture.side_effect = [frame('main', 'old_grid'), stale, frame(section, 'empty'), image]
+                pending = [frame('main', 'old_grid'), stale]
+                if section == 'support':
+                    pending.append(frame(section, 'empty'))
+                session.capture.side_effect = [*pending, image]
                 self.assertIs(FullShadowSession.switch(session, section), image)
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(session.capture.call_count, 4)
-                self.assertLess(self.elapsed, nav.TAB_RENDER_GRACE_S)
+                if section == 'support':
+                    self.assertEqual(session.capture.call_count, 4)
+                    self.assertLess(self.elapsed, nav.TAB_RENDER_GRACE_S)
+                else:
+                    self.assertEqual(session.capture.call_count, 3)
+                    self.assertGreater(self.elapsed, nav.TAB_RENDER_GRACE_S)
 
     def test_possible_empty_experience_keeps_the_render_grace_period(self):
         image = frame('experience', 'empty')
