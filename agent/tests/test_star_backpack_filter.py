@@ -1,9 +1,10 @@
 """Regression coverage for the filter render and filtered inventory boundaries."""
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
@@ -75,6 +76,41 @@ class FilterTests(TestCase):
         owner.recover_position.assert_called_once_with(stats, inventory, page, image, image, plan, reanchor=True)
         inventory.merge_terminal.assert_not_called()
 
+    def test_orange_scan_reads_experience_after_reset_and_does_not_reopen_filter_on_tab_switch(self):
+        session = self.orange_session()
+        FullShadowSession.scan_orange(session)
+
+        stages = {'quality_filter.apply_orange', 'scan', 'switch', 'quality_filter.restore', 'read_experience'}
+        self.assertEqual([step for step in session.mock_calls if step[0] in stages], [
+            call.quality_filter.apply_orange(), call.scan('main', 'main'),
+            call.switch('support'), call.scan('support', 'support'),
+            call.quality_filter.restore(), call.read_experience(),
+        ])
+        self.assertTrue(session.filter_checks['restore']['complete'])
+        session.quality_filter.verify_orange.assert_not_called()
+
+    def test_unconfirmed_filter_reset_keeps_the_scanned_sections_and_skips_experience(self):
+        session = self.orange_session()
+        session.quality_filter.restore.side_effect = RuntimeError('reset timed out')
+        with self.assertRaisesRegex(RuntimeError, 'filter reset unconfirmed'):
+            FullShadowSession.scan_orange(session)
+
+        self.assertEqual(session.scan.call_args_list, [call('main', 'main'), call('support', 'support')])
+        self.assertFalse(session.filter_checks['restore']['complete'])
+        session.read_experience.assert_not_called()
+
+    @staticmethod
+    def orange_session():
+        session = Mock()
+        session.context.tasker.stopping = False
+        session.defer_capture_writes.side_effect = nullcontext
+        session.quality_filter.restore_required = True
+        session.filter_checks = {}
+        session.last_capture = {'file': 'test.png'}
+        session.read_bag.return_value = 'main'
+        session.switch.return_value = 'support'
+        session.experience = {'complete': True}
+        return session
 
     def test_reusable_action_routes_scopes_to_separate_local_output(self):
         context = object()

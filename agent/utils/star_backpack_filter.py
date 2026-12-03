@@ -85,15 +85,6 @@ class BackpackQualityFilter:
         self._click('确认')
         return self._backpack_ready('filter-main-applied', 'main')
 
-    def verify_orange(self, section):
-        image = self._open(section)
-        selected = filter_selection(image)
-        self._click('关闭')
-        backpack = self._backpack_ready(f'filter-{section}-retained', section)
-        if selected != ORANGE_SELECTION:
-            raise RuntimeError(f'orange filter lost on {section}: {sorted(selected)}')
-        return backpack
-
     def restore(self):
         image = self.capture('filter-restore-start')
         if filter_selection(image) is None:

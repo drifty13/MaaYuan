@@ -793,18 +793,13 @@ class FullShadowSession:
             raise RuntimeError('section limit reached without confirmed bottom')
         summary.update(final_count=len(v.items),raw_observations=v.observation_count,tail_duplicates=sum(x['duplicate_count'] for x in v.tail_diagnostics),tail_new=sum(x['new_count'] for x in v.tail_diagnostics),section_wall_ms=now_ms(started));summary.pop('_deadline',None)
         return summary
-    def switch(self,section,*,verify_filter=False):
+    def switch(self,section):
         self.progress('switch_' + section)
         node = {'support': '星石背包-点击辅星', 'experience': '星石背包-点击经验星曜'}[section]
         previous_gray = self.settled_frame.gray if self.settled_frame is not None else None
         run_navigation_node(self.context, node, post_delay=0)
         with nullcontext() if section == 'experience' else self.defer_capture_writes():
             image = wait_for_backpack_tab(self.capture, self.check_backpack, section, previous_gray)
-            if verify_filter:
-                started = time.perf_counter()
-                image = self.quality_filter.verify_orange(section)
-                self.filter_checks[section] = {'qualities': ['orange'], 'wall_ms': now_ms(started),
-                                               'file': self.last_capture['file']}
             return image if section == 'experience' else self.stabilize(image, 'selected-' + section, section)
     def read_experience(self):
         self.section = 'experience'
@@ -830,7 +825,8 @@ class FullShadowSession:
                                               'file': self.last_capture['file']}
                 main = self.stabilize(main, 'initial-main', 'main')
             self.scan('main', self.read_bag(main))
-            self.scan('support', self.switch('support', verify_filter=True))
+            self.scan('support', self.switch('support'))
+            self.progress('restore_orange_filter')
         finally:
             if self.quality_filter.restore_required and not self.context.tasker.stopping:
                 started = time.perf_counter()
@@ -842,6 +838,12 @@ class FullShadowSession:
                 else:
                     self.filter_checks['restore'] = {'complete': True, 'wall_ms': now_ms(started),
                                                      'file': self.last_capture['file']}
+        self.check()
+        if not self.filter_checks.get('restore', {}).get('complete'):
+            raise RuntimeError('star backpack filter reset unconfirmed before experience scan')
+        self.read_experience()
+        if not self.experience['complete']:
+            logger.warning('经验星曜数量识别不完整，已保留确认的结果。')
 
     def execute(self):
         try:
@@ -902,13 +904,12 @@ class FullShadowSession:
             inventory={'schemaVersion':2,'mode':'local-shadow','complete':full,'sections':{s:{'complete':self.sections.get(s,{}).get('complete',False),'count':len(v.items),'items':v.items} for s,v in self.inventories.items()},'experience':experience_summary(self.experience),'bag':bag_summary(self.bag)}
             scope_info = {}
             if self.orange_only:
-                scope_info = {'scope': {'sections': ['main', 'support'], 'qualities': ['orange']},
+                scope_info = {'scope': {'sections': ['main', 'support'], 'qualities': ['orange'],
+                                        'experience': 'unfiltered'},
                               'filter_checks': self.filter_checks}
                 inventory.update(schemaVersion=1, mode='local-filtered-star-scan', scope=scope_info['scope'])
-                inventory.pop('experience')
             write(self.out/'inventory.json',inventory)
-            if not self.orange_only:
-                write(self.out/'experience-results.json',self.experience)
+            write(self.out/'experience-results.json',self.experience)
             write(self.out/'tail-merge.json',{s:v.tail_diagnostics for s,v in self.inventories.items()})
             for s,v in self.inventories.items():
                 write(self.out/(s+'-results.json'),{**self.sections.get(s,{'section':s,'complete':False}), 'final_count':len(v.items),'raw_observations':v.observation_count,'tail_duplicates':sum(t['duplicate_count'] for t in v.tail_diagnostics),'tail_new':sum(t['new_count'] for t in v.tail_diagnostics)})
@@ -937,7 +938,7 @@ class StarFullLocalOcrShadow(CustomAction):
 
 @AgentServer.custom_action('StarScanLocal')
 class StarScanLocal(CustomAction):
-    """Reusable local scan. The scope determines whether to filter and read experience."""
+    """Reusable local scan. The scope can filter the main and support lists."""
 
     def run(self, context: Context, argv: CustomAction.RunArg):
         params = json.loads(argv.custom_action_param or '{}')
