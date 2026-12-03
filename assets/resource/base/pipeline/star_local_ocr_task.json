@@ -31,7 +31,7 @@
       }
     },
     "focus": {
-      "Node.Action.Starting": "正在扫描并同步所选范围。若上次同范围的同步失败，会先重试原批次。",
+      "Node.Action.Starting": "正在扫描所选范围。同步成功后会用本次结果整体替换云端背包。若上次同范围的同步失败，会先重试原批次。",
       "Node.Action.Succeeded": {
         "content": "星石范围同步完成，实际数量见任务日志。",
         "display": ["log", "toast"]

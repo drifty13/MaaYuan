@@ -36,6 +36,7 @@ class TaskEntryTests(unittest.TestCase):
         scan_range = current['option']['只扫描橙星']
         self.assertEqual(scan_range['label'], '扫描范围')
         self.assertEqual(scan_range['type'], 'select')
+        self.assertIn('整体替换 YuanHub 当前背包', scan_range['description'])
         self.assertEqual(scan_range['default_case'], '完整背包（同步）')
         full, orange, purple_main = scan_range['cases']
         self.assertEqual((full['name'], orange['name'], purple_main['name']),
