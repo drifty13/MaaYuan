@@ -703,10 +703,12 @@
       "cases": [
         {
           "name": "完整背包（同步）",
+          "label": "完整背包",
           "pipeline_override": {}
         },
         {
           "name": "仅橙星（同步）",
+          "label": "仅橙星",
           "description": "先读取经验星曜，再用橙色筛选扫描主星和辅星。",
           "pipeline_override": {
             "星石采集启动": {
@@ -716,6 +718,7 @@
         },
         {
           "name": "橙星＋紫色主星（同步）",
+          "label": "橙星＋紫色主星",
           "description": "先全扫主星并保留橙色和紫色主星，再读取经验星曜，最后用橙色筛选扫描辅星。",
           "pipeline_override": {
             "星石采集启动": {

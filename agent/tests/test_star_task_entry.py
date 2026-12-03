@@ -41,6 +41,8 @@ class TaskEntryTests(unittest.TestCase):
         full, orange, purple_main = scan_range['cases']
         self.assertEqual((full['name'], orange['name'], purple_main['name']),
                          ('完整背包（同步）', '仅橙星（同步）', '橙星＋紫色主星（同步）'))
+        self.assertEqual((full['label'], orange['label'], purple_main['label']),
+                         ('完整背包', '仅橙星', '橙星＋紫色主星'))
         self.assertEqual(full['pipeline_override'], {})
         scoped_route = {'星石采集启动': {'next': ['星石本地OCR-范围同步']}}
         self.assertEqual(orange['pipeline_override'], scoped_route)
