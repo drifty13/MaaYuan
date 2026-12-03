@@ -313,23 +313,32 @@ class FullShadowSession:
                                      'first_unread_row': inventory.next_row,
                                      'accepted_count': len(inventory.items), 'attempts': attempts})
 
+    @staticmethod
+    def _stationary_frontier_view(previous, page, before, after):
+        first_row = previous.get('frontier_first_source_row')
+        if first_row is None:
+            return None
+        if not np.array_equal(before, after) and not frame_stability(before, after)['stable']:
+            return None
+        # Compare the same visible rows despite small capture differences. The
+        # boundary classifier still has to verify position and current fields.
+        cards = [card for card in page['geometry']['cards'] if card['rowIndex'] >= first_row]
+        records = [record for record in page['records'] if record['row'] >= first_row]
+        last_row = max((record['row'] for record in records), default=first_row - 1)
+        if not records or any(card['rowIndex'] > last_row for card in cards):
+            raise RuntimeError('stationary frontier still contains an unconfirmed row; checkpoint preserved')
+        return {**page, 'geometry': {**page['geometry'], 'cards': cards}, 'records': records,
+                'frontier_first_source_row': first_row}
+
     def process_frontier(self, summary, inventory, before, after, page, plan, cycle, event):
         """Use a verified frontier to accept new rows or correct an obstructed landing."""
         predecessor = inventory.last_page
-        first_row = predecessor.get('frontier_first_source_row')
-        if first_row is not None and np.array_equal(before, after):
-            # The same pixels verify only leading overlap we already removed.
-            # Keep current OCR and every trailing row for the terminal checks.
-            geometry = {**page['geometry'], 'cards': [card for card in page['geometry']['cards']
-                                                       if card['rowIndex'] >= first_row]}
-            records = [record for record in page['records'] if record['row'] >= first_row]
-            last_row = max((record['row'] for record in records), default=first_row - 1)
-            if not records or any(card['rowIndex'] > last_row for card in geometry['cards']):
-                raise RuntimeError('stationary frontier still contains an unconfirmed row; checkpoint preserved')
-            projected = {**page, 'geometry': geometry, 'records': records,
-                         'frontier_first_source_row': first_row}
-            return FullShadowSession.process_transition(self, summary, inventory, before, after,
-                                                        projected, plan, cycle, event, raw_page=page)
+        projected = FullShadowSession._stationary_frontier_view(predecessor, page, before, after)
+        if projected is not None:
+            stationary = FullShadowSession.process_transition(self, summary, inventory, before, after,
+                                                              projected, plan, cycle, event, raw_page=page)
+            if stationary is not None:
+                return stationary
         predecessor_base = inventory.last_base
         next_row = inventory.next_row
         assessment = assess_frontier(predecessor, page, before, after, plan,
@@ -419,11 +428,10 @@ class FullShadowSession:
                                              'measured_vertical_shift_px': assessment['shift_px'] - previous_shift})
 
     def _recover_transition(self, summary, inventory, before, after, page, plan, cycle, event, decision,
-                            *, extra_touch=0, reanchor=False, raw_page=None):
-        diagnostic = page if raw_page is None else raw_page
-        diagnostic.update(status='recovery_required', scan_transition=decision)
+                            *, extra_touch=0, reanchor=False):
+        page.update(status='recovery_required', scan_transition=decision)
         event['scan_state'] = decision['state']
-        self.save_page(diagnostic, cycle, event)
+        self.save_page(page, cycle, event)
         if reanchor:
             image, recovered, next_plan = self.recover_position(
                 summary, inventory, page, before, after, plan, extra_touch=extra_touch, reanchor=True)
@@ -442,6 +450,8 @@ class FullShadowSession:
         except BoundaryPositionError:
             raise
         except ValueError as exc:
+            if raw_page is not None:
+                return None
             if 'frontier' in page:
                 raise BoundaryPositionError('first unread fields could not be confirmed; checkpoint preserved',
                                             {**page['frontier'], 'first_unread_row': inventory.next_row,
@@ -449,7 +459,10 @@ class FullShadowSession:
             decision = {'state': 'RECOVERY_REQUIRED', 'basis': 'unconfirmed_grid', 'reason': str(exc)}
             return FullShadowSession._recover_transition(self, summary, inventory, previous, after, page,
                                                          plan, cycle, event, decision, extra_touch=extra_touch,
-                                                         reanchor=True, raw_page=raw_page)
+                                                         reanchor=True)
+        if raw_page is not None and not (decision['state'] == 'NO_MOVE_CANDIDATE'
+                                         or decision.get('stationary_alias')):
+            return None  # Re-evaluate movement using the full page.
         page['scan_transition']=decision;event['scan_state']=decision['state']
         diagnostics['scan_transition'] = decision
         if decision['state']=='TERMINAL_CANDIDATES':
@@ -458,8 +471,7 @@ class FullShadowSession:
             return after,page,plan,decision
         if decision['state']=='RECOVERY_REQUIRED':
             return FullShadowSession._recover_transition(self, summary, inventory, previous, after, page,
-                                                         plan, cycle, event, decision, extra_touch=extra_touch,
-                                                         raw_page=raw_page)
+                                                         plan, cycle, event, decision, extra_touch=extra_touch)
 
         if decision['basis']=='boundary':
             transition=inventory.merge_terminal(page,decision['row_offset'])
@@ -486,14 +498,15 @@ class FullShadowSession:
 
     def _observe_terminal_probe(self,previous,page,before,after,plan,cycle,event):
         """Observe a pending terminal page without touching the accepted inventory."""
-        if has_clipped_bottom(page):
+        view = FullShadowSession._stationary_frontier_view(previous, page, before, after) or page
+        if has_clipped_bottom(view):
             raise RuntimeError('bottom confirmation still contains a clipped row; checkpoint preserved')
-        decision=classify_scan_transition(previous,page,before,after,plan)
+        decision=classify_scan_transition(previous,view,before,after,plan)
         page.update(status='terminal_probe',scan_transition=decision)
         event['scan_state']=decision['state']
         self.save_page(page,cycle,event)
         event['stationary_confirmation']=decision['state']=='NO_MOVE_CANDIDATE'
-        return decision
+        return decision, view
 
     def _trusted_bag_count(self):
         count=self.bag.get('currentCount')
@@ -598,7 +611,7 @@ class FullShadowSession:
             cycle=time.perf_counter()
             after,event=self.swipe_capture(summary,probe_plan,label)
             observed=self.recognize(after,page['sourceImageId']+'-'+('confirmation' if label=='bottom-confirmation' else label))
-            outcome=FullShadowSession._observe_terminal_probe(
+            outcome, view = FullShadowSession._observe_terminal_probe(
                 self,page,observed,before,after,probe_plan,cycle,event)
             if outcome['state']!='NO_MOVE_CANDIDATE':
                 if periodic:
@@ -607,7 +620,7 @@ class FullShadowSession:
                                                  extra_touch=confirmation['probes']*probe_plan['touch_length_px'])
                 raise RuntimeError('ambiguous terminal page moved during bottom probe; checkpoint preserved')
             stationary.append(outcome)
-            before,page=after,observed
+            before,page=after,view
 
         endpoint=classify_boundary(terminal_page,page,first,after,probe_plan)
         confirmed=confirmed_no_move(*stationary,endpoint)

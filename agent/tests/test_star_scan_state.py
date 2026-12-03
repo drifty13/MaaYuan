@@ -344,6 +344,36 @@ class ScanControlTests(unittest.TestCase):
   self.assertEqual(saved[-1]['scan_transition']['state'],'NO_MOVE_CANDIDATE')
   self.assertEqual(len(saved[-1]['records']),15)
 
+ def test_stationary_bottom_with_a_full_overlapping_row_and_capture_noise(self):
+  initial, last = synthetic_page(0,403), synthetic_page(3,433)
+  repeated = (last[0], np.minimum(last[1], 254) + 1)
+  confirmed = (last[0], np.maximum(last[1], 1) - 1)
+  self.assertFalse(np.array_equal(last[1], repeated[1]))
+  self.assertFalse(np.array_equal(repeated[1], confirmed[1]))
+  owner,saved,gestures = self.owner([initial,last,repeated,confirmed],
+                                    [last[1],repeated[1],confirmed[1]])
+  result = FullShadowSession.scan(owner,'main',initial[1])
+  self.assertTrue(result['complete'])
+  self.assertEqual((result['final_count'], result['recovery_attempts'], result['bottom_attempts']), (28,0,1))
+  self.assertEqual([label for _,label in gestures], ['page-001','page-002','bottom-confirmation'])
+  self.assertNotEqual(gestures[1][0]['touch_length_px'], gestures[2][0]['touch_length_px'])
+  for page in saved[-2:]:
+   self.assertEqual(page['scan_transition']['state'], 'NO_MOVE_CANDIDATE')
+   self.assertEqual(page['acceptance']['new_count'], 0)
+   self.assertEqual(len(page['records']), 16)
+
+ def test_near_stationary_frontier_still_checks_the_current_ocr_result(self):
+  initial, last = synthetic_page(0,403), synthetic_page(3,433)
+  repeated = (copy.deepcopy(last[0]), np.minimum(last[1], 254) + 1)
+  changed = next(record for record in repeated[0]['records'] if record['row'] == 2)
+  changed['resolved']['level'] = 2
+  owner,_,gestures = self.owner([initial,last,repeated], [last[1],repeated[1]])
+  with self.assertRaisesRegex(rows.BoundaryPositionError, 'stationary boundary OCR disagrees'):
+   FullShadowSession.scan(owner,'main',initial[1])
+  self.assertEqual(len(gestures), 2)
+  self.assertEqual(len(owner.inventories['main'].items), 28)
+  self.assertFalse(owner.sections['main']['complete'])
+
  def test_stationary_projection_cannot_hide_unrecorded_trailing_geometry(self):
   initial, last = synthetic_page(0,403), synthetic_page(3,335,(4,4,4,4,4))
   last[0]['records']=[record for record in last[0]['records'] if record['row']<4]
