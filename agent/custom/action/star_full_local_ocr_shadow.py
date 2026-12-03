@@ -1,4 +1,4 @@
-"""Opt-in complete local OCR Shadow; reusable navigation and positional tail merge.
+"""Local star inventory scan with reusable navigation and positional tail merge.
 
 No upload orchestration is imported or executed. Existing production entries stay unchanged.
 """
@@ -19,8 +19,9 @@ from utils.star_bag_ocr import recognize_bag,empty_bag,bag_summary
 from utils import logger
 from utils.star_swipe_calibration import swipe_pipeline
 from utils.star_frame_stability import NameStability, glyph_motion
+from utils.star_backpack_filter import BackpackQualityFilter, filtered_top_fits_in_view
 from utils.star_backpack_navigation import (
-    identify_star_entry, prepare_star_backpack_entry, run_navigation_node, wait_for_backpack_tab,
+    TAB_RENDER_GRACE_S, identify_star_entry, prepare_star_backpack_entry, run_navigation_node, wait_for_backpack_tab,
 )
 from utils.star_four_row_inventory import (
     BoundaryPositionError, MAX_FORWARD_TOUCH_PX, PageStore, PositionInventory,
@@ -29,14 +30,14 @@ from utils.star_four_row_inventory import (
     frontier_correction_swipe, has_clipped_bottom, initial_forward_plan, layout,
     plan_forward, recovery_swipe, retry_swipe, validate_swipe, verify_recovery, verify_recovery_anchor,
 )
-__all__=['StarFullLocalOcrShadow']
+__all__=['StarFullLocalOcrShadow', 'StarScanLocal']
 SCAN_SWIPE_TIMING = {'swipe_duration_ms': 600, 'swipe_end_hold_ms': 600}
 FORWARD_SETTLE_MAX_S = 8
 SYNC_DIAGNOSTICS_RETENTION_VERSION = 1
 
 
 class FullShadowSession:
-    def __init__(self,context,params):
+    def __init__(self,context,params,*,orange_only=False):
         if params.get('shadow') is not True:raise ValueError('explicit local Shadow mode required')
         run_id=params.get('run_id',datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+uuid.uuid4().hex[:8])
         if not isinstance(run_id,str) or not run_id.strip() or run_id in {'.','..'} or any(c in run_id for c in ('/','\\',':')):
@@ -52,6 +53,9 @@ class FullShadowSession:
         self.captures=[];self.events=[];self.page_timings=[];self.navigation=[];self.nav_total_ms=0.;self.nav_serial=0
         self.inventories={s:PositionInventory(s) for s in ('main','support')};self.sections={};self.call_count=0;self.ocr_backend=None;self.recognizer=None;self.pending=None;self.last_capture=None;self.bag_ref=None
         self.recovery_checkpoints=set();self.position_recoveries=[]
+        self.orange_only = orange_only
+        self.filter_checks = {}
+        self.quality_filter = BackpackQualityFilter(context, self.capture, self.check_backpack) if orange_only else None
         self.settling_geometry=None;self.settled_frame=None
         self.capture_batch = None
         self.pending_capture_write = None
@@ -183,6 +187,8 @@ class FullShadowSession:
         self.settling_geometry=geometry
         page=self.recognizer.image(image,sid,geometry=geometry,geometry_wall_ms=gm);page['section']=self.section;page['capture']=self.last_capture;page['identity']=check;self.pending=page
         for r in page['records']:r['section']=self.section;r['businessCandidate']['page_type']=self.section
+        if self.orange_only and any(r['resolved'].get('quality') != '橙' for r in page['records']):
+            raise RuntimeError('filtered page contains an unconfirmed or non-orange quality')
         return page
     def save_page(self,page,cycle,gesture=None):
         self.flush_capture_writes()
@@ -529,13 +535,17 @@ class FullShadowSession:
 
     def _select_terminal_offset(self,summary,inventory,page,offsets):
         other_section='main' if inventory.section=='support' else 'support'
+        filtered = getattr(self, 'orange_only', False)
         other_count=None
-        if self.sections.get(other_section,{}).get('complete') is True:
+        if not filtered and self.sections.get(other_section,{}).get('complete') is True:
             other_count=len(self.inventories[other_section].items)
-        count=FullShadowSession._trusted_bag_count(self)
+        count=None if filtered else FullShadowSession._trusted_bag_count(self)
         candidates=[]
-        summary['terminal_selection']={'bag_count':self.bag.get('currentCount'),
-            'bag_count_trusted':count is not None,'other_section_count':other_count,'candidates':candidates}
+        if filtered:
+            summary['terminal_selection'] = {'basis': 'filtered_slot_coverage', 'candidates': candidates}
+        else:
+            summary['terminal_selection']={'bag_count':self.bag.get('currentCount'),
+                'bag_count_trusted':count is not None,'other_section_count':other_count,'candidates':candidates}
         for offset in offsets:
             try:
                 candidate=inventory.preview_terminal(page,offset)
@@ -547,6 +557,11 @@ class FullShadowSession:
                 if count is not None:
                     candidate['count_difference']=candidate['expected_total']-count
             candidates.append(candidate)
+        if filtered:
+            viable = [entry['row_offset'] for entry in candidates if 'section_count' in entry]
+            if not viable:
+                raise RuntimeError('no viable filtered tail offsets; checkpoint preserved')
+            return viable[0] if len(viable) == 1 else None
         if other_count is None:
             if not any('section_count' in candidate for candidate in candidates):
                 raise RuntimeError('no viable terminal candidates; checkpoint preserved')
@@ -642,6 +657,9 @@ class FullShadowSession:
             raise RuntimeError('bottom endpoint position unconfirmed; no repeated confirmation without new evidence')
         offset=FullShadowSession._select_terminal_offset(self,summary,inventory,terminal_page,offsets)
         event['terminal_selection']=summary['terminal_selection']
+        if offset is None and getattr(self, 'orange_only', False):
+            summary['bottom_resumes'] += 1
+            return self.recover_position(summary, inventory, terminal_page, previous, after, plan, reanchor=True)
         if offset is not None:
             event['terminal_merge']=FullShadowSession._commit_terminal(summary,inventory,terminal_page,offset)
         summary.update(stop_reason='bottom_no_move_confirmed',bottom_confirmation_file=self.last_capture['file'])
@@ -734,9 +752,24 @@ class FullShadowSession:
     def scan(self,section,initial):
         self.section=section;self.progress('scan_'+section);started=time.perf_counter();cycle=time.perf_counter();v=self.inventories[section]
         summary={'section':section,'complete':False,'swipes':0,'normal_pages':0,'stop_reason':None,'_deadline':time.perf_counter()+180,'recovery_attempts':0,'recovery_ms':0.,'bottom_attempts':0,'bottom_resumes':0};self.sections[section]=summary
-        page=self.recognize(initial,section+'-000');accepted=v.accept_initial(page);page['status']='accepted';page['acceptance']=accepted;self.save_page(page,cycle);summary['normal_pages']=int(len(page['records'])==16)
+        orange_only = getattr(self, 'orange_only', False)
+        page = self.recognize(initial, section+'-000')
+        if orange_only and not page['geometry']['cards']:
+            # A blank transitional render can pass identity before the list appears.
+            time.sleep(TAB_RENDER_GRACE_S)
+            with self.defer_capture_writes():
+                initial = self.stabilize(self.capture('empty-'+section), 'empty-'+section, section)
+            page = self.recognize(initial, section+'-000')
+        short_view = orange_only and filtered_top_fits_in_view(initial, page['geometry'])
+        accepted = (v.accept_initial(page) if page['records'] or not short_view
+                    else {'accepted': 0, 'duplicates': 0, 'tail_new': 0})
+        page.update(status='accepted', acceptance=accepted)
+        self.save_page(page, cycle)
+        summary['normal_pages'] = int(len(page['records']) == 16)
+        if short_view:
+            summary.update(complete=True, stop_reason='filtered_list_fits_at_top')
         previous=initial;plan=initial_forward_plan(page['geometry']);page_number=0
-        while summary['swipes']<30:
+        while not summary['complete'] and summary['swipes']<30:
             cycle=time.perf_counter();page_number+=1;self.progress(section+f'_page_{page_number}')
             label = f'page-{page_number:03d}'
             if 'unread_center_px' in plan:
@@ -760,13 +793,18 @@ class FullShadowSession:
             raise RuntimeError('section limit reached without confirmed bottom')
         summary.update(final_count=len(v.items),raw_observations=v.observation_count,tail_duplicates=sum(x['duplicate_count'] for x in v.tail_diagnostics),tail_new=sum(x['new_count'] for x in v.tail_diagnostics),section_wall_ms=now_ms(started));summary.pop('_deadline',None)
         return summary
-    def switch(self,section):
+    def switch(self,section,*,verify_filter=False):
         self.progress('switch_' + section)
         node = {'support': '星石背包-点击辅星', 'experience': '星石背包-点击经验星曜'}[section]
         previous_gray = self.settled_frame.gray if self.settled_frame is not None else None
         run_navigation_node(self.context, node, post_delay=0)
         with nullcontext() if section == 'experience' else self.defer_capture_writes():
             image = wait_for_backpack_tab(self.capture, self.check_backpack, section, previous_gray)
+            if verify_filter:
+                started = time.perf_counter()
+                image = self.quality_filter.verify_orange(section)
+                self.filter_checks[section] = {'qualities': ['orange'], 'wall_ms': now_ms(started),
+                                               'file': self.last_capture['file']}
             return image if section == 'experience' else self.stabilize(image, 'selected-' + section, section)
     def read_experience(self):
         self.section = 'experience'
@@ -781,6 +819,29 @@ class FullShadowSession:
             if self.last_capture is not previous_capture:
                 self.experience.update(captured=True, file=self.last_capture['file'])
         self.check()
+
+    def scan_orange(self):
+        try:
+            with self.defer_capture_writes():
+                self.progress('apply_orange_filter')
+                started = time.perf_counter()
+                main = self.quality_filter.apply_orange()
+                self.filter_checks['main'] = {'qualities': ['orange'], 'wall_ms': now_ms(started),
+                                              'file': self.last_capture['file']}
+                main = self.stabilize(main, 'initial-main', 'main')
+            self.scan('main', self.read_bag(main))
+            self.scan('support', self.switch('support', verify_filter=True))
+        finally:
+            if self.quality_filter.restore_required and not self.context.tasker.stopping:
+                started = time.perf_counter()
+                try:
+                    self.quality_filter.restore()
+                except RuntimeError as exc:
+                    self.filter_checks['restore'] = {'complete': False, 'error': str(exc), 'wall_ms': now_ms(started)}
+                    logger.warning('星石筛选恢复未确认，重进背包可清除筛选。')
+                else:
+                    self.filter_checks['restore'] = {'complete': True, 'wall_ms': now_ms(started),
+                                                     'file': self.last_capture['file']}
 
     def execute(self):
         try:
@@ -799,17 +860,20 @@ class FullShadowSession:
                 self.progress('unified_navigation')
                 main=self.navigation_acceptance() if self.params.get('verify_navigation_routes',False) else self.prepare()
                 self.bag_ref = main
-                with self.defer_capture_writes():
-                    main = self.stabilize(main, 'initial-main', 'main')
-                main = self.read_bag(main)
-                self.scan('main', main)
-                self.scan('support', self.switch('support'))
-                FullShadowSession.resolve_pending_terminals(self)
-                self.read_experience()
+                if self.orange_only:
+                    self.scan_orange()
+                else:
+                    with self.defer_capture_writes():
+                        main = self.stabilize(main, 'initial-main', 'main')
+                    main = self.read_bag(main)
+                    self.scan('main', main)
+                    self.scan('support', self.switch('support'))
+                    FullShadowSession.resolve_pending_terminals(self)
+                    self.read_experience()
             total=sum(len(v.items) for v in self.inventories.values())
-            if not self.params.get('inspect_only') and not self.bag['complete']:
+            if not self.orange_only and not self.params.get('inspect_only') and not self.bag['complete']:
                 raise RuntimeError('game backpack count/capacity unconfirmed; complete scan cannot upload')
-            if self.bag['complete'] and self.bag['currentCount']!=total:
+            if not self.orange_only and self.bag['complete'] and self.bag['currentCount']!=total:
                 self.bag['warnings'].append('bag_count_inventory_mismatch')
                 write(self.out/'bag-results.json',self.bag)
                 raise RuntimeError('game backpack count differs from complete scanned instance count')
@@ -836,14 +900,21 @@ class FullShadowSession:
             for summary in self.sections.values():summary.pop('_deadline',None)
             full=self.outcome=='completed' and all(self.sections.get(s,{}).get('complete',False) for s in ('main','support')) and 'bag_count_inventory_mismatch' not in self.bag['warnings']
             inventory={'schemaVersion':2,'mode':'local-shadow','complete':full,'sections':{s:{'complete':self.sections.get(s,{}).get('complete',False),'count':len(v.items),'items':v.items} for s,v in self.inventories.items()},'experience':experience_summary(self.experience),'bag':bag_summary(self.bag)}
+            scope_info = {}
+            if self.orange_only:
+                scope_info = {'scope': {'sections': ['main', 'support'], 'qualities': ['orange']},
+                              'filter_checks': self.filter_checks}
+                inventory.update(schemaVersion=1, mode='local-filtered-star-scan', scope=scope_info['scope'])
+                inventory.pop('experience')
             write(self.out/'inventory.json',inventory)
-            write(self.out/'experience-results.json',self.experience)
+            if not self.orange_only:
+                write(self.out/'experience-results.json',self.experience)
             write(self.out/'tail-merge.json',{s:v.tail_diagnostics for s,v in self.inventories.items()})
             for s,v in self.inventories.items():
                 write(self.out/(s+'-results.json'),{**self.sections.get(s,{'section':s,'complete':False}), 'final_count':len(v.items),'raw_observations':v.observation_count,'tail_duplicates':sum(t['duplicate_count'] for t in v.tail_diagnostics),'tail_new':sum(t['new_count'] for t in v.tail_diagnostics)})
             write(self.out/'result.json',{'run_id':self.params['run_id'],
-                'diagnostics_retention_version':SYNC_DIAGNOSTICS_RETENTION_VERSION,'outcome':self.outcome,'sections':self.sections,'pages':self.store.index,'page_timings':self.page_timings,'captures':self.captures,'events':self.events,'context_calls':self.call_count,'action_wall_ms':now_ms(self.started),'experience':experience_summary(self.experience)})
-            write(self.out/'timing.json',{'page_timings':self.page_timings,'navigation_ms':self.nav_total_ms,'sections':self.sections,'action_wall_ms':now_ms(self.started),'context_calls':self.call_count})
+                'diagnostics_retention_version':SYNC_DIAGNOSTICS_RETENTION_VERSION,'outcome':self.outcome,'sections':self.sections,'pages':self.store.index,'page_timings':self.page_timings,'captures':self.captures,'events':self.events,'context_calls':self.call_count,'action_wall_ms':now_ms(self.started),'experience':experience_summary(self.experience),**scope_info})
+            write(self.out/'timing.json',{'page_timings':self.page_timings,'navigation_ms':self.nav_total_ms,'sections':self.sections,'action_wall_ms':now_ms(self.started),'context_calls':self.call_count,**scope_info})
             write(self.root/'latest.json',{'run_id':self.params['run_id'],'directory':self.out.name,'outcome':self.outcome,'complete':full})
             logger.info(f'星石本地识别 {self.outcome}，结果：{self.out / "inventory.json"}')
 
@@ -862,3 +933,19 @@ class StarFullLocalOcrShadow(CustomAction):
         finally:
             call(diagnostics,'finish_star',session.out,
                  stopped=getattr(getattr(context,'tasker',None),'stopping',False) or getattr(context,'stop',False) is True)
+
+
+@AgentServer.custom_action('StarScanLocal')
+class StarScanLocal(CustomAction):
+    """Reusable local scan. The scope determines whether to filter and read experience."""
+
+    def run(self, context: Context, argv: CustomAction.RunArg):
+        params = json.loads(argv.custom_action_param or '{}')
+        scope = params.get('scope', 'full')
+        if scope not in ('full', 'orange'):
+            raise ValueError('unsupported local star scan scope')
+        options = {'shadow': True, 'output': f'debug/star-local-scan/{scope}'}
+        if 'run_id' in params:
+            options['run_id'] = params['run_id']
+        session = FullShadowSession(context, options, orange_only=(scope == 'orange'))
+        return session.execute()

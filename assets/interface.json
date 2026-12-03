@@ -10042,6 +10042,15 @@
               "next": ["星石采集启动"]
             }
           }
+        },
+        {
+          "name": "星石橙星扫描（本地测试）",
+          "description": "在游戏内筛选橙色品质，扫描主星和辅星。结果保存到 debug/star-local-scan/orange。",
+          "pipeline_override": {
+            "百宝箱启动": {
+              "next": ["星石本地OCR-扫描"]
+            }
+          }
         }
       ]
     },

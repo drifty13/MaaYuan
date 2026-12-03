@@ -30,12 +30,16 @@ class TaskEntryTests(unittest.TestCase):
     def test_one_toolbox_entry_preserves_other_cases_and_connection_definition(self):
         current=json.loads((ROOT/'assets/interface.json').read_text(encoding='utf-8'))
         cases=current['option']['百宝箱-模式']['cases']
-        self.assertEqual([c['name'] for c in cases],['剧情速读','密探赠礼薅五铢钱','使用兑换码','采集密探信息','自动识别背包','星石背包整理'])
-        self.assertEqual(cases[-1]['option'], ['星石识别诊断'])
-        self.assertEqual(cases[-1]['pipeline_override'], {'百宝箱启动': {'next': ['星石采集启动']}})
+        self.assertEqual([c['name'] for c in cases],['剧情速读','密探赠礼薅五铢钱','使用兑换码','采集密探信息','自动识别背包','星石背包整理','星石橙星扫描（本地测试）'])
+        self.assertEqual(cases[-2]['option'], ['星石识别诊断'])
+        self.assertEqual(cases[-2]['pipeline_override'], {'百宝箱启动': {'next': ['星石采集启动']}})
+        self.assertEqual(cases[-1]['pipeline_override'], {'百宝箱启动': {'next': ['星石本地OCR-扫描']}})
         for resource in ('base', 'zh_tw'):
             guide = json.loads((ROOT/f'assets/resource/{resource}/pipeline/star_local_ocr_guide.json').read_text(encoding='utf-8'))
             self.assertEqual(guide['星石采集启动']['next'], ['星石本地OCR-完整背包'])
+            local = json.loads((ROOT/f'assets/resource/{resource}/pipeline/star_local_scan.json').read_text(encoding='utf-8'))
+            self.assertEqual(local['星石本地OCR-扫描']['action']['param'],
+                             {'custom_action': 'StarScanLocal', 'custom_action_param': {'scope': 'orange'}})
         self.assertIn('连接码',current['option'])
         self.assertNotIn('同步星石至YuanHub',current['option'])
         self.assertEqual(len([t for t in current['task'] if t.get('entry')=='百宝箱启动']),1)
