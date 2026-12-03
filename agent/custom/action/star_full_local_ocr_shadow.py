@@ -40,6 +40,17 @@ ORANGE_FILTER_SECTIONS = {
 }
 
 
+def custom_inventory_scope(scan_scope):
+    scope = {'sections': ['main', 'support'], 'experience': 'unfiltered'}
+    if scan_scope == 'orange':
+        scope['qualities'] = ['orange']
+    elif scan_scope == 'orange_with_purple_main':
+        scope['qualities_by_section'] = {'main': ['orange', 'purple'], 'support': ['orange']}
+    else:
+        raise ValueError('unsupported custom star scan scope')
+    return scope
+
+
 class FullShadowSession:
     def __init__(self,context,params,*,scan_scope='full'):
         if params.get('shadow') is not True:raise ValueError('explicit local Shadow mode required')
@@ -926,11 +937,7 @@ class FullShadowSession:
                        'experience':experience_summary(self.experience),'bag':bag_summary(self.bag)}
             scope_info = {}
             if self.scan_scope in ORANGE_FILTER_SECTIONS:
-                scope = {'sections': ['main', 'support'], 'experience': 'unfiltered'}
-                if self.scan_scope == 'orange':
-                    scope['qualities'] = ['orange']
-                else:
-                    scope['qualities_by_section'] = {'main': ['orange', 'purple'], 'support': ['orange']}
+                scope = custom_inventory_scope(self.scan_scope)
                 scope_info = {'scope': scope, 'filter_checks': self.filter_checks}
                 inventory.update(schemaVersion=1, mode='local-filtered-star-scan', scope=scope)
             write(self.out/'inventory.json',inventory)

@@ -31,7 +31,65 @@ def local_inventory():
         'support': dict(complete=True, count=1, items=[support])},
         experience=dict(complete=True, structured=True, orangeCount=0, purpleCount=525, whiteCount=91))
 
+def scoped_inventory(scope):
+    local = local_inventory()
+    local.update(schemaVersion=1, mode='local-filtered-star-scan', scope=session.custom_inventory_scope(scope),
+                 bag=dict(complete=True, currentCount=238, capacity=270))
+    local['sections']['support']['items'][0]['quality'] = '橙'
+    if scope == 'orange_with_purple_main':
+        main = local['sections']['main']
+        main['items'].append(dict(section='main', name='武曲', quality='紫', level=20))
+        main['count'] += 1
+    return local
+
+
 class InventorySyncTests(unittest.TestCase):
+    def test_scoped_payload_keeps_the_game_total_separate_from_selected_counts(self):
+        for scope, main_count in (('orange', 2), ('orange_with_purple_main', 3)):
+            with self.subTest(scope=scope):
+                local = scoped_inventory(scope)
+                payload = sync.compact_inventory(local, SCAN)
+                self.assertEqual(payload['version'], 2)
+                self.assertEqual(payload['scope'], scope)
+                self.assertEqual(payload['counts'], dict(main=main_count, support=1))
+                self.assertEqual(payload['bag'], dict(current_count=238, capacity=270))
+                self.assertEqual(payload['experience'], dict(orange=0, purple=525, white=91))
+                self.assertIn('本次同步主星', sync.sync_success_message(local))
+                self.assertNotIn('背包3/270', sync.sync_success_message(local))
+                local['sections']['support']['items'][0]['quality'] = '紫'
+                with self.assertRaisesRegex(ValueError, '超出本次扫描范围'):
+                    sync.compact_inventory(local, SCAN)
+
+    def test_pending_scoped_upload_retries_only_scoped_endpoint_with_same_batch(self):
+        calls = []
+
+        def open_request(request, *, timeout):
+            calls.append((request.full_url, request.data))
+            if len(calls) == 1:
+                raise HTTPError(request.full_url, 404, 'old server', {}, BytesIO(b'{}'))
+            payload = json.loads(request.data)
+            return BytesIO(json.dumps(dict(data=dict(
+                status='synced', scan_id=payload['scan_id'], account_id='test', generation=1,
+            ))).encode('utf-8'))
+
+        scope = 'orange_with_purple_main'
+        settings = UploadSettings('仅保存到本地', 'isolated-test-token', 'https://sync.invalid')
+        with (tempfile.TemporaryDirectory() as directory,
+              patch.object(sync, 'read_upload_settings', return_value=settings),
+              patch.object(sync, 'get_bound_account', return_value=BoundAccount('test', 'test')),
+              patch.object(sync.urllib_request, 'build_opener', return_value=SimpleNamespace(open=open_request))):
+            root = Path(directory)
+            (root / 'inventory.json').write_text(json.dumps(scoped_inventory(scope)), encoding='utf-8')
+            first = sync.sync_saved_inventory(object(), root, scan_scope=scope)
+            self.assertFalse(first['success'])
+            self.assertIn('尚未支持按范围同步', first['message'])
+            with self.assertRaisesRegex(ValueError, '与所选扫描范围不一致'):
+                sync.sync_saved_inventory(object(), root, scan_scope='orange')
+            self.assertTrue(sync.sync_saved_inventory(object(), root, scan_scope=scope)['success'])
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[0], calls[1])
+            self.assertEqual(calls[0][0], 'https://sync.invalid/open-api/star/inventory-sync/scoped')
+
     def test_task_resumes_pending_batch_without_rescanning_and_reports_failure(self):
         class Context:
             pass

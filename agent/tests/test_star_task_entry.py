@@ -39,19 +39,23 @@ class TaskEntryTests(unittest.TestCase):
         self.assertEqual(scan_range['default_case'], '完整背包（同步）')
         full, orange, purple_main = scan_range['cases']
         self.assertEqual((full['name'], orange['name'], purple_main['name']),
-                         ('完整背包（同步）', '仅橙星（本地）', '橙星＋紫色主星（本地）'))
+                         ('完整背包（同步）', '仅橙星（同步）', '橙星＋紫色主星（同步）'))
         self.assertEqual(full['pipeline_override'], {})
-        local_route = {'星石采集启动': {'next': ['星石本地OCR-扫描']}}
-        self.assertEqual(orange['pipeline_override'], local_route)
+        scoped_route = {'星石采集启动': {'next': ['星石本地OCR-范围同步']}}
+        self.assertEqual(orange['pipeline_override'], scoped_route)
         self.assertEqual(purple_main['pipeline_override'], {
-            **local_route,
-            '星石本地OCR-扫描': {'action': {'type': 'Custom', 'param': {
-                'custom_action': 'StarScanLocal', 'custom_action_param': {'scope': 'orange_with_purple_main'},
+            **scoped_route,
+            '星石本地OCR-范围同步': {'action': {'type': 'Custom', 'param': {
+                'custom_action': 'StarInventorySync',
+                'custom_action_param': {'shadow': True, 'scope': 'orange_with_purple_main'},
             }}},
         })
         for resource in ('base', 'zh_tw'):
             guide = json.loads((ROOT/f'assets/resource/{resource}/pipeline/star_local_ocr_guide.json').read_text(encoding='utf-8'))
             self.assertEqual(guide['星石采集启动']['next'], ['星石本地OCR-完整背包'])
+            task = json.loads((ROOT/f'assets/resource/{resource}/pipeline/star_local_ocr_task.json').read_text(encoding='utf-8'))
+            self.assertEqual(task['星石本地OCR-范围同步']['action']['param'],
+                             {'custom_action': 'StarInventorySync', 'custom_action_param': {'shadow': True, 'scope': 'orange'}})
             local = json.loads((ROOT/f'assets/resource/{resource}/pipeline/star_local_scan.json').read_text(encoding='utf-8'))
             self.assertEqual(local['星石本地OCR-扫描']['action']['param'],
                              {'custom_action': 'StarScanLocal', 'custom_action_param': {'scope': 'orange'}})
